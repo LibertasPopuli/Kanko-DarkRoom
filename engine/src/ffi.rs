@@ -65,8 +65,20 @@ pub unsafe extern "C" fn ng_info(photo: *const Photo) -> *mut c_char {
     .map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
+/// Fotoğraf için seçilebilecek lensler (JSON). `ng_free_string` ile bırakılır.
 /// # Safety
-/// `s`, `ng_info` sonucu olmalı.
+/// `photo` açık olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_lenses(photo: *const Photo) -> *mut c_char {
+    guard(|| {
+        let s = serde_json::to_string(unsafe { &*photo }.lenses()).map_err(|e| e.to_string())?;
+        CString::new(s).map_err(|e| e.to_string())
+    })
+    .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// # Safety
+/// `s`, `ng_info` veya `ng_lenses` sonucu olmalı.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_free_string(s: *mut c_char) {
     if !s.is_null() {

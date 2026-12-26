@@ -21,6 +21,8 @@ external Pointer<Void> _open(Pointer<Utf8> path);
 external void _close(Pointer<Void> photo);
 @Native<Pointer<Utf8> Function(Pointer<Void>)>(symbol: 'ng_info')
 external Pointer<Utf8> _info(Pointer<Void> photo);
+@Native<Pointer<Utf8> Function(Pointer<Void>)>(symbol: 'ng_lenses')
+external Pointer<Utf8> _lenses(Pointer<Void> photo);
 @Native<Void Function(Pointer<Utf8>)>(symbol: 'ng_free_string')
 external void _freeString(Pointer<Utf8> s);
 @Native<
@@ -120,6 +122,8 @@ class PhotoInfo {
       temp = (j['temp'] as num).toDouble(),
       tint = (j['tint'] as num).toDouble(),
       gpu = j['gpu'],
+      lens = j['lens'],
+      lensMatch = j['lensMatch'],
       sharpen = (j['sharpen'] as num).toDouble(),
       noiseColor = (j['noiseColor'] as num).toDouble();
 
@@ -131,9 +135,16 @@ class PhotoInfo {
   final String camera, gpu;
   final double iso, shutter, aperture, focal, temp, tint;
 
+  /// Fotoğrafta yazan lens ve ona uyan düzeltme kaydının adı.
+  final String lens;
+  final String? lensMatch;
+
   /// Dosya türüne göre değişen başlangıç değerleri.
   final double sharpen, noiseColor;
 }
+
+/// Seçilebilecek lens. [sure]: fotoğraftaki bilgilerle uyuşuyor.
+typedef LensChoice = ({String id, String name, bool sure});
 
 typedef Frame = ({Uint8List pixels, Uint32List histogram});
 
@@ -256,6 +267,16 @@ class Photo {
     return (pixels: data.materialize().asUint8List(), histogram: hist);
   }
 
+  /// Bu fotoğrafta kullanılmış olabilecek lensler, en olası başta.
+  Future<List<LensChoice>> lenses() async {
+    final h = _handle;
+    final json = await _worker.run(() => _lensesJob(h));
+    return [
+      for (final j in (jsonDecode(json) as List).cast<Map<String, dynamic>>())
+        (id: j['id'], name: j['name'], sure: j['sure']),
+    ];
+  }
+
   Future<void> exportJpeg(
     Settings settings,
     String path, {
@@ -328,6 +349,14 @@ Never _fail() => throw EngineException(_lastError().toDartString());
     Uint32List.fromList(hist.asTypedList(768)),
   );
 });
+
+String _lensesJob(int h) {
+  final s = _lenses(Pointer.fromAddress(h));
+  if (s == nullptr) _fail();
+  final json = s.toDartString();
+  _freeString(s);
+  return json;
+}
 
 void _exportJob(int h, String json, String path, String options) => using((a) {
   final ok = _exportJpeg(

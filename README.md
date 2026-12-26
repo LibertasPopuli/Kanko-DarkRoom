@@ -13,6 +13,7 @@ Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
   - `src/exif.rs`: çekim bilgilerinin JPEG'e taşınması
   - `src/thumb.rs`: galeri için küçük resimler
   - `src/mask.rs`: bölgesel düzenleme maskeleri ve fırça
+  - `src/lens.rs`: lens tanıma, lens düzeltme ve perspektif
   - `src/color.rs`: Kelvin/ton modeli
   - `src/geometry.rs`, `src/curve.rs`: kırpma/döndürme ve ton eğrisi
   - `src/ffi.rs`: uygulamanın çağırdığı C arayüzü
@@ -67,3 +68,9 @@ HEIC/AVIF okuma: [heifer](https://github.com/HarpeLm/Heifer) (MIT / Apache 2.0).
 
 Yazılımsal Vulkan (llvmpipe) testlerde `SIGILL` ile çökerse `GALLIUM_OVERRIDE_CPU_CAPS=avx` ile
 çalıştır; bazı sanal makinelerde işlemcinin desteklemediği komutlar üretiyor.
+
+## Lens verisi
+
+`engine/data/lenses.json`, [Lensfun](https://github.com/lensfun/lensfun) lens
+veritabanından `engine/tools/lensfun.py` ile dönüştürülmüştür ve
+[CC BY-SA 3.0](engine/data/LICENSE-lenses.txt) ile lisanslıdır.

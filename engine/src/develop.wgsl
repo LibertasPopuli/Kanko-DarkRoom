@@ -24,6 +24,12 @@ struct Params {
     blend: vec4f,  // geçiş genişliği, denge
     place: vec4f,  // doku pikseli -> maske konumu (uzun kenar = 1): ölçek, kayma x, y; maske sayısı
     show: vec4f,   // gösterilen maske (-1 yok), fırça katmanının uzun kenarı
+    center: vec4f, // lens.rs'teki Warp; merkez, yarım köşegen (doku pikseli), ölçek
+    tilt: vec4f,   // perspektif x, y; konum değişiyor mu, renk saçağı var mı
+    bend: vec4f,
+    red: vec4f,
+    blue: vec4f,
+    shade: vec4f,
     masks: array<Mask, 8>,
     hsl: array<vec4f, 8>,
     curve: array<vec4f, 256>,
@@ -253,21 +259,45 @@ fn apply_curve(v: vec3f) -> vec3f {
     );
 }
 
+fn sample(s: vec2f) -> vec3f {
+    if (p.mx.w > 0.5) { return bicubic(s); }
+    return bilinear(s);
+}
+
+// Düzeltilmiş konum -> kaynaktaki konum, merkeze göre (Warp::map).
+fn warp(d: vec2f) -> vec2f {
+    let q = d * p.center.w / max(1.0 + p.center.w * dot(p.tilt.xy, d), 0.05);
+    let r = length(q);
+    return q * (1.0 + r * (p.bend.x + r * (p.bend.y + r * (p.bend.z + r * p.bend.w))));
+}
+
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let o = vec3f(pos.xy, 1.0);
     let s = vec2f(dot(p.mx.xyz, o), dot(p.my.xyz, o));
     if (any(s < p.bounds.xy) || any(s > p.bounds.zw)) { return vec4f(0.0, 0.0, 0.0, 1.0); }
-    var cam: vec3f;
-    if (p.mx.w > 0.5) { cam = bicubic(s); } else { cam = bilinear(s); }
+    var at = s; // kaynaktaki yeri; maskeler düzeltilmiş kareye (s) göredir
+    var d = (s - p.center.xy) / p.center.z;
+    if (p.tilt.z > 0.5) {
+        d = warp(d);
+        at = p.center.xy + d * p.center.z;
+    }
+    var cam = sample(at);
+    let r = length(d);
+    if (p.tilt.w > 0.5) {
+        cam.r = sample(p.center.xy + d * (p.red.x + r * (p.red.y + r * p.red.z)) * p.center.z).r;
+        cam.b = sample(p.center.xy + d * (p.blue.x + r * (p.blue.y + r * p.blue.z)) * p.center.z).b;
+    }
+    let r2 = r * r;
+    let lift = p.shade.w * r2 - log2(max(1.0 + r2 * (p.shade.x + r2 * (p.shade.y + r2 * p.shade.z)), 0.1));
     let l0 = log2(max(dot(p.luma.xyz, cam), 1e-5));
     // Genel ayarların üzerine bu noktadaki maskelerinki eklenir.
     var tone = p.tone.xyz;
     var look = vec3f(p.range.z, p.local.x, p.local.y); // doygunluk, berraklık, pus
-    var ev_mask = 0.0;
+    var ev_mask = lift;
     var shown = 0.0;
     if (p.place.w > 0.0) {
         let q = s * p.place.x + p.place.yz;
-        let light = pow(clamp(exp2(l0) * p.haze.w, 0.0, 1.0), 1.0 / 2.2);
+        let light = pow(clamp(exp2(l0 + lift) * p.haze.w, 0.0, 1.0), 1.0 / 2.2);
         var wb = vec3f(1.0);
         for (var n = 0; n < i32(p.place.w); n++) {
             let m = mask_at(n, q, light);
@@ -283,7 +313,7 @@ fn apply_curve(v: vec3f) -> vec3f {
     }
     var over = 0.0; // pikselin çevresinden kaç EV parlak olduğu
     if (p.flags.w > 0.5) {
-        let g = guide_at(s);
+        let g = guide_at(at);
         over = l0 - (g.x * l0 + g.y);
         let ratio = cam / p.haze.rgb;
         // Pikselin kendisinden fazlası pus olamaz; yoksa koyu bölgeler siyaha ezilir.

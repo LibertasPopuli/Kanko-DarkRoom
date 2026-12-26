@@ -1,5 +1,6 @@
 //! Dosya açma: RAW (LibRaw) ve JPEG, PNG, TIFF, WebP, BMP, GIF, HEIC, AVIF.
 use crate::color::{self, Mat3, Vec3};
+use crate::exif;
 use image::ImageDecoder;
 use rayon::prelude::*;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -30,6 +31,8 @@ pub struct Source {
     pub shutter: f32,
     pub aperture: f32,
     pub focal: f32,
+    /// En kısa/uzun odak ve bu odaklardaki en açık diyafram; bilinmiyorsa 0.
+    pub lens_spec: [f32; 4],
 }
 
 #[repr(C)]
@@ -45,6 +48,7 @@ struct NgRaw {
     shutter: f32,
     aperture: f32,
     focal: f32,
+    lens_spec: [f32; 4],
     make: [c_char; 64],
     model: [c_char; 64],
     lens: [c_char; 128],
@@ -204,6 +208,7 @@ fn raw(bytes: &[u8]) -> Result<Source, String> {
         shutter: r.shutter,
         aperture: r.aperture,
         focal: r.focal,
+        lens_spec: r.lens_spec.map(|v| if v.is_finite() { v } else { 0.0 }),
     })
 }
 
@@ -225,6 +230,13 @@ fn standard(bytes: Vec<u8>) -> Result<Source, String> {
     Ok(from_srgb(rgb, exif))
 }
 
+#[cfg(test)]
+pub fn blank(w: u32, h: u32) -> Source {
+    let mut s = from_srgb(image::ImageBuffer::new(1, 1), None);
+    (s.width, s.height) = (w, h);
+    s
+}
+
 fn from_srgb(rgb: image::ImageBuffer<image::Rgb<u16>, Vec<u16>>, exif: Option<Vec<u8>>) -> Source {
     let lut: Vec<u16> = (0..=65535u32)
         .map(|i| {
@@ -233,6 +245,7 @@ fn from_srgb(rgb: image::ImageBuffer<image::Rgb<u16>, Vec<u16>>, exif: Option<Ve
             (l * 65535.0).round() as u16
         })
         .collect();
+    let shot = exif.as_deref().and_then(exif::read).unwrap_or_default();
     let (width, height) = rgb.dimensions();
     let mut data = rgb.into_raw();
     data.par_iter_mut().for_each(|v| *v = lut[*v as usize]);
@@ -246,15 +259,16 @@ fn from_srgb(rgb: image::ImageBuffer<image::Rgb<u16>, Vec<u16>>, exif: Option<Ve
         mul: [1.0; 3],
         is_raw: false,
         damaged: false,
-        make: String::new(),
-        model: String::new(),
-        lens: String::new(),
+        make: shot.make,
+        model: shot.model,
+        lens: shot.lens,
         date: String::new(),
         exif,
-        iso: 0.0,
-        shutter: 0.0,
-        aperture: 0.0,
-        focal: 0.0,
+        iso: shot.iso,
+        shutter: shot.shutter,
+        aperture: shot.aperture,
+        focal: shot.focal,
+        lens_spec: shot.lens_spec,
     }
 }
 

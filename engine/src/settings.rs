@@ -1,6 +1,7 @@
 //! Düzenleme ayarları ve bunların GPU parametrelerine çevrilmesi.
 use crate::decode::Source;
 use crate::gpu::{Pass, Step};
+use crate::lens::Warp;
 use crate::mask::{self, Kind, Mask};
 use crate::noise::{Noise, SCALES};
 use crate::{color, curve};
@@ -52,6 +53,15 @@ pub struct Settings {
     pub sat: [f64; 8],
     pub lum: [f64; 8],
     pub curve: Curves,
+    /// Lens düzeltme (lens.rs).
+    pub lens: bool,
+    /// Kullanıcının seçtiği lens: fotoğraftaki lens adı (lens::key) ve seçilen
+    /// kayıt. Başka lensle çekilmiş fotoğrafa kopyalanırsa etkisizdir.
+    pub lens_pick: Option<[String; 2]>,
+    pub lens_distortion: f64,
+    pub lens_vignette: f64,
+    pub perspective_x: f64,
+    pub perspective_y: f64,
     /// Bkz. geometry.rs. Yoksa fotoğrafın tamamı (ufuk açısının izin verdiği kadarı).
     pub crop: Option<[f64; 4]>,
     /// Ufuk düzeltme, derece; pozitif saat yönü.
@@ -104,6 +114,15 @@ pub struct Params {
     pub place: [f32; 4],
     /// Gösterilen maske (-1 yok), fırça katmanının uzun kenarı.
     pub show: [f32; 4],
+    /// Fotoğrafın merkezi (doku pikseli), yarım köşegen (doku pikseli), ölçek.
+    pub center: [f32; 4],
+    /// Perspektif x, y; konum değişiyor mu, renk saçağı düzeltiliyor mu.
+    tilt: [f32; 4],
+    bend: [f32; 4],
+    red: [f32; 4],
+    blue: [f32; 4],
+    /// k1..k3, elle köşe ışığı.
+    shade: [f32; 4],
     masks: [MaskParams; mask::MAX],
     hsl: [[f32; 4]; 8],
     curve: [[f32; 4]; curve::SIZE],
@@ -338,6 +357,12 @@ impl Settings {
             blend: [half(self.grade_blend), n(self.grade_balance), 0.0, 0.0],
             place: [0.0, 0.0, 0.0, self.masks.len().min(mask::MAX) as f32],
             show: [-1.0, 0.0, 0.0, 0.0],
+            center: [0.0, 0.0, 1.0, 1.0],
+            tilt: [0.0; 4],
+            bend: [0.0; 4],
+            red: [0.0; 4],
+            blue: [0.0; 4],
+            shade: [0.0; 4],
             masks: std::array::from_fn(|i| self.mask_params(src, i)),
             hsl: std::array::from_fn(|i| [n(self.hue[i]), n(self.sat[i]), n(self.lum[i]), 0.0]),
             curve: std::array::from_fn(|i| {
@@ -349,6 +374,16 @@ impl Settings {
 }
 
 impl Params {
+    pub fn warp(&mut self, w: &Warp) {
+        let three = |v: [f64; 3], last: f64| [v[0], v[1], v[2], last].map(|v| v as f32);
+        self.center[3] = w.fit as f32;
+        self.tilt = [w.tilt[0], w.tilt[1], w.moves() as u8 as f64, w.fringes() as u8 as f64].map(|v| v as f32);
+        self.bend = w.bend.map(|v| v as f32);
+        self.red = three(w.red, 0.0);
+        self.blue = three(w.blue, 0.0);
+        self.shade = three(w.shade, w.lift);
+    }
+
     pub fn hide_vignette(&mut self) {
         self.local[2] = 0.0;
     }

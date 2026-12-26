@@ -170,3 +170,148 @@ pub fn build(s: &Source) -> Vec<u8> {
     ifd(&mut out, &shot, false);
     out
 }
+
+/// Dosyadaki çekim bilgileri; bulunmayanlar boş veya 0.
+#[derive(Debug, Default, PartialEq)]
+pub struct Shot {
+    pub make: String,
+    pub model: String,
+    pub lens: String,
+    pub iso: f32,
+    pub shutter: f32,
+    pub aperture: f32,
+    pub focal: f32,
+    pub lens_spec: [f32; 4],
+}
+
+/// TIFF düzenindeki bir veri bloğu.
+#[derive(Clone, Copy)]
+struct Tiff<'a> {
+    data: &'a [u8],
+    le: bool,
+}
+
+impl<'a> Tiff<'a> {
+    fn new(data: &'a [u8]) -> Option<(Tiff<'a>, usize)> {
+        let le = match data.get(..4)? {
+            b"II*\0" => true,
+            b"MM\0*" => false,
+            _ => return None,
+        };
+        let t = Tiff { data, le };
+        Some((t, t.num(4, 4)? as usize))
+    }
+    fn num(&self, at: usize, n: usize) -> Option<u32> {
+        let b = self.data.get(at..at.checked_add(n)?)?;
+        let add = |a: u32, v: &u8| a << 8 | *v as u32;
+        Some(if self.le { b.iter().rev().fold(0, add) } else { b.iter().fold(0, add) })
+    }
+    /// Etiketin türü, eleman sayısı ve verisinin yeri.
+    fn find(&self, ifd: usize, tag: u32) -> Option<(u32, usize, usize)> {
+        let n = self.num(ifd, 2)? as usize;
+        let o = (0..n).map(|i| ifd + 2 + i * 12).find(|o| self.num(*o, 2) == Some(tag))?;
+        let (kind, count) = (self.num(o + 2, 2)?, self.num(o + 4, 4)? as usize);
+        let size = match kind {
+            3 | 8 => 2,
+            4 | 9 => 4,
+            5 | 10 => 8,
+            _ => 1,
+        };
+        let inline = count.checked_mul(size)? <= 4;
+        Some((kind, count, if inline { o + 8 } else { self.num(o + 8, 4)? as usize }))
+    }
+    fn text(&self, ifd: usize, tag: u32) -> Option<String> {
+        let (_, n, at) = self.find(ifd, tag)?;
+        let b = self.data.get(at..at.checked_add(n)?)?;
+        let end = b.iter().position(|c| *c == 0).unwrap_or(n);
+        Some(String::from_utf8_lossy(&b[..end]).trim().to_string())
+    }
+    fn value(&self, ifd: usize, tag: u32, i: usize) -> Option<f32> {
+        let (kind, n, at) = self.find(ifd, tag)?;
+        if i >= n {
+            return None;
+        }
+        let v = match kind {
+            3 => self.num(at + i * 2, 2)? as f32,
+            4 => self.num(at + i * 4, 4)? as f32,
+            5 => self.num(at + i * 8, 4)? as f32 / self.num(at + i * 8 + 4, 4)? as f32,
+            _ => return None,
+        };
+        v.is_finite().then_some(v)
+    }
+    fn spec(&self, ifd: usize, tag: u32) -> Option<[f32; 4]> {
+        let mut v = [0.0; 4];
+        for (i, v) in v.iter_mut().enumerate() {
+            *v = self.value(ifd, tag, i).unwrap_or(0.0);
+        }
+        (v[0] > 0.0).then_some(v)
+    }
+}
+
+pub fn read(e: &[u8]) -> Option<Shot> {
+    let (t, main) = Tiff::new(e)?;
+    let mut s = Shot {
+        make: t.text(main, 0x010F).unwrap_or_default(),
+        model: t.text(main, 0x0110).unwrap_or_default(),
+        ..Default::default()
+    };
+    let Some(sub) = t.find(main, 0x8769).and_then(|f| t.num(f.2, 4)) else { return Some(s) };
+    let sub = sub as usize;
+    let v = |tag| t.value(sub, tag, 0).unwrap_or(0.0);
+    (s.iso, s.shutter, s.aperture, s.focal) = (v(0x8827), v(0x829A), v(0x829D), v(0x920A));
+    s.lens = t.text(sub, 0xA434).unwrap_or_default();
+    s.lens_spec = t
+        .spec(sub, 0xA432)
+        .or_else(|| {
+            // Eski Nikon'lar lensi yalnızca kendi bölümüne yazar.
+            let (_, n, at) = t.find(sub, 0x927C)?;
+            let note = e.get(at..at.checked_add(n)?)?;
+            let (t, ifd) = Tiff::new(note.strip_prefix(b"Nikon\0")?.get(4..)?)?;
+            t.spec(ifd, 0x84)
+        })
+        .unwrap_or_default();
+    Some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_back_what_it_writes() {
+        let mut s = crate::decode::blank(4, 4);
+        (s.make, s.model, s.lens) = ("Nikon".into(), "D90".into(), "18-105mm f/3.5-5.6".into());
+        (s.iso, s.shutter, s.aperture, s.focal) = (400.0, 0.004, 5.6, 35.0);
+        let r = read(&build(&s)).unwrap();
+        assert_eq!((&r.make[..], &r.model[..], &r.lens[..]), ("Nikon", "D90", "18-105mm f/3.5-5.6"));
+        assert_eq!([r.iso, r.shutter, r.aperture, r.focal], [400.0, 0.004, 5.6, 35.0]);
+        assert_eq!(r.lens_spec, [0.0; 4]);
+    }
+
+    #[test]
+    fn finds_lens_in_nikon_section() {
+        // Büyük uçlu; Exif bölümü yalnızca üretici notu içeriyor.
+        let entry = |tag: u16, kind: u16, n: u32, v: u32| {
+            [&tag.to_be_bytes()[..], &kind.to_be_bytes(), &n.to_be_bytes(), &v.to_be_bytes()].concat()
+        };
+        let ifd = |e: Vec<u8>| [&[0, 1][..], &e, &[0; 4]].concat();
+        let mut note = b"Nikon\0\x02\x10\0\0MM\0*\0\0\0\x08".to_vec();
+        note.extend(ifd(entry(0x84, 5, 4, 26)));
+        for v in [180u32, 1050, 35, 56] {
+            note.extend(v.to_be_bytes());
+            note.extend(10u32.to_be_bytes());
+        }
+        let mut e = b"MM\0*\0\0\0\x08".to_vec();
+        e.extend(ifd(entry(0x8769, 4, 1, 26)));
+        e.extend(ifd(entry(0x927C, 7, note.len() as u32, 44)));
+        e.extend(&note);
+        assert_eq!(read(&e).unwrap().lens_spec, [18.0, 105.0, 3.5, 5.6]);
+        // Yarım veya bozuk veri çökertmez.
+        for i in 0..e.len() {
+            read(&e[..i]);
+            let mut b = e.clone();
+            b[i] = 0xFF;
+            read(&b);
+        }
+    }
+}

@@ -2,6 +2,7 @@
 // Çıktı: demosaic edilmiş, beyaz dengesi çarpanları uygulanmış, kamera renk
 // uzayında, doğrusal 16 bit RGB. Renk dönüşümü ve ton işlemleri motorda yapılır.
 #include "libraw/libraw.h"
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <new>
@@ -15,6 +16,7 @@ struct NgRaw {
   float mul[3];     // uygulanmış beyaz dengesi çarpanları
   int32_t damaged; // dosyanın bir kısmı okunamadı
   float iso, shutter, aperture, focal;
+  float lens_spec[4]; // en kısa/uzun odak, bu odaklardaki en açık diyafram
   char make[64], model[64], lens[128], date[20];
   void *owner;
 };
@@ -68,7 +70,25 @@ int ng_raw_decode(const uint8_t *buf, size_t len, NgRaw *out) {
     out->focal = o.focal_len;
     strncpy(out->make, lr->imgdata.idata.make, 63);
     strncpy(out->model, lr->imgdata.idata.model, 63);
-    strncpy(out->lens, lr->imgdata.lens.Lens, 127);
+    const auto &l = lr->imgdata.lens;
+    const auto &m = l.makernotes;
+    const float specs[3][4] = {
+        {l.MinFocal, l.MaxFocal, l.MaxAp4MinFocal, l.MaxAp4MaxFocal},
+        {m.MinFocal, m.MaxFocal, m.MaxAp4MinFocal, m.MaxAp4MaxFocal},
+        {l.dng.MinFocal, l.dng.MaxFocal, l.dng.MaxAp4MinFocal, l.dng.MaxAp4MaxFocal},
+    };
+    for (const auto &s : specs)
+      if (s[0] > 0 && out->lens_spec[0] <= 0) memcpy(out->lens_spec, s, sizeof s);
+    strncpy(out->lens, l.Lens[0] ? l.Lens : m.Lens, 127);
+    // Nikon lens adını yazmaz ama özelliklerini yazar: "AF-S 18-105mm f/3.5-5.6 G VR".
+    const float *s = out->lens_spec;
+    if (!out->lens[0] && s[0] > 0) {
+      char focal[32], ap[32] = "";
+      snprintf(focal, sizeof focal, s[1] > s[0] ? "%g-%gmm" : "%gmm", s[0], s[1]);
+      if (s[2] > 0) snprintf(ap, sizeof ap, s[3] > s[2] ? " f/%.2g-%.2g" : " f/%.2g", s[2], s[3]);
+      snprintf(out->lens, sizeof out->lens, "%.16s%s%s%s%.16s", m.LensFeatures_pre, m.LensFeatures_pre[0] ? " " : "",
+               focal, ap, m.LensFeatures_suf);
+    }
     // LibRaw çekim saatini yerel saat sayarak çevirir; aynı yolla geri al.
     if (o.timestamp > 0)
       if (const tm *t = localtime(&o.timestamp))

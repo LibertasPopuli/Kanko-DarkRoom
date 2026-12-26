@@ -443,6 +443,39 @@ fn mask_luminance_range_and_overlay() {
 }
 
 #[test]
+fn manual_lens_corrections_bend_the_photo() {
+    let p = Photo::open(&png("lens.png", 900, 600, |x, y| if (x / 100 + y / 100) % 2 == 0 { [110; 3] } else { [200; 3] })).unwrap();
+    let plain = p.develop_full(&Settings::default()).unwrap();
+    assert_eq!(p.develop_full(&set(|s| s.lens = true)).unwrap(), plain, "lensi bilinmeyen dosya değişmemeli");
+    for f in [
+        (|s: &mut Settings| s.lens_distortion = 100.0) as fn(&mut Settings),
+        |s| s.lens_distortion = -100.0,
+        |s| s.perspective_y = 80.0,
+        |s| s.perspective_x = -80.0,
+        |s| { s.perspective_y = 50.0; s.rotate = 1; s.flip = true; s.angle = 3.0 },
+    ] {
+        let i = p.develop_full(&set(f)).unwrap();
+        // Boş (tam siyah) kenar yok.
+        let (w, h) = i.dimensions();
+        for (x, y) in (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)])) {
+            assert!(i.get_pixel(x, y).0[1] > 80, "{x} {y}");
+        }
+        // Önizleme ile kayıt aynı yeri gösterir.
+        let v = render(&p, &set(f), &whole(&p, &set(f), w.max(h)));
+        let far = i.pixels().zip(v.pixels()).filter(|(a, b)| a.0[1].abs_diff(b.0[1]) > 60).count();
+        assert!(far < (w * h / 200) as usize, "{far}");
+    }
+    // Dikey perspektif: üst kenarda daha dar bir bölge görünür.
+    let i = p.develop_full(&set(|s| s.perspective_y = 80.0)).unwrap();
+    let turns = |y| (1..900).filter(|x| i.get_pixel(*x, y).0[1].abs_diff(i.get_pixel(x - 1, y).0[1]) > 50).count();
+    assert!(turns(3) < turns(596), "{} {}", turns(3), turns(596));
+    // Köşe ışığı merkezi değiştirmez.
+    let i = p.develop_full(&set(|s| s.lens_vignette = 60.0)).unwrap();
+    assert!(i.get_pixel(3, 3).0[1] > plain.get_pixel(3, 3).0[1] + 15);
+    assert!(i.get_pixel(451, 301).0[1].abs_diff(plain.get_pixel(451, 301).0[1]) <= 1);
+}
+
+#[test]
 fn export_resizes_and_strips_location() {
     use image::{ImageDecoder, ImageEncoder};
     for le in [true, false] {

@@ -73,6 +73,20 @@ const effects = [
   Control('grain', 'Film greni', 0, 100),
   Control('grainSize', 'Gren boyu', 0, 100, initial: 50),
 ];
+const lensManual = [
+  Control('lensDistortion', 'Eğrilik (fıçı / yastık)', -100, 100),
+  Control('lensVignette', 'Köşe ışığı', -100, 100),
+  Control('perspectiveY', 'Dikey perspektif', -100, 100),
+  Control('perspectiveX', 'Yatay perspektif', -100, 100),
+];
+const lensKeys = [
+  'lens',
+  'lensPick',
+  'lensDistortion',
+  'lensVignette',
+  'perspectiveY',
+  'perspectiveX',
+];
 const gradeMix = [
   Control('gradeBlend', 'Geçiş', 0, 100, initial: 50),
   Control('gradeBalance', 'Denge', -100, 100),
@@ -99,7 +113,10 @@ const hslColours = [
 const _geometry = {'crop', 'angle', 'rotate', 'flip'};
 
 /// Yeri fotoğrafa bağlı olan, başka fotoğrafa kopyalanmayan alanlar.
-const _own = {..._geometry, 'masks'};
+const _own = {..._geometry, 'masks', 'perspectiveY', 'perspectiveX'};
+
+/// "Önce" görünümünde korunanlar: kare yerinden oynamasın.
+const _frame = {..._geometry, ...lensKeys};
 
 /// Fotoğrafın kendisine özgü olan, görünüm uygulanınca değişmeyen alanlar.
 const _perPhoto = {'temp', 'tint', 'exposure'};
@@ -200,6 +217,27 @@ class Editor extends ChangeNotifier {
     list[c.index!] = v;
     if (list.every((x) => x == 0)) return {...settings}..remove(c.key);
     return {...settings, c.key: list};
+  }
+
+  bool get lens => settings['lens'] == true;
+
+  /// Kullanıcının bu lens için seçtiği kaydın kimliği.
+  String? get lensPick => switch (settings['lensPick']) {
+    [final key, final String id] when key == photo?.info.lens => id,
+    _ => null,
+  };
+
+  /// Uygulanan lens kaydının adı; tanınamadıysa null.
+  String? get lensName =>
+      lensPick?.split('|').skip(1).join('|') ?? photo?.info.lensMatch;
+
+  /// [pick] verilirse o lens kullanılır; verilmezse kendiliğinden seçilir.
+  void setLens(bool on, {String? pick}) {
+    final s = {...settings}..remove('lensPick');
+    on ? s['lens'] = true : s.remove('lens');
+    if (on && pick != null) s['lensPick'] = [photo!.info.lens, pick];
+    _apply(s);
+    endGesture();
   }
 
   void setGrade(int range, double hue, double sat) {
@@ -742,7 +780,7 @@ class Editor extends ChangeNotifier {
           _showOriginal
               ? {
                   for (final e in settings.entries)
-                    if (_geometry.contains(e.key)) e.key: e.value,
+                    if (_frame.contains(e.key)) e.key: e.value,
                 }
               : settings,
           view,

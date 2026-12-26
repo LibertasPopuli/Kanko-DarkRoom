@@ -7,6 +7,7 @@ pub mod ffi;
 pub mod geometry;
 mod gpu;
 mod guide;
+pub mod lens;
 pub mod mask;
 mod noise;
 mod settings;
@@ -19,7 +20,7 @@ use geometry::Geometry;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// Dışa aktarmada bir seferde işlenen parçanın kenarı.
 const TILE: u32 = 2048;
@@ -38,6 +39,7 @@ pub struct Photo {
     guide_size: [f64; 2],
     haze: [f32; 3],
     brushes: Mutex<Brushes>,
+    lenses: OnceLock<Vec<lens::Match>>,
     view: Mutex<Slot>,
     histogram: Mutex<Slot>,
 }
@@ -110,6 +112,9 @@ pub struct Info {
     /// RAW'da farklı olan başlangıç değerleri.
     pub sharpen: f64,
     pub noise_color: f64,
+    /// Fotoğraftaki lens adı ve kendiliğinden seçilen düzeltme kaydı.
+    pub lens: String,
+    pub lens_match: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -167,7 +172,7 @@ impl Photo {
         let guide = gpu.guide(g.width, g.height, &g.data);
         let guide_size = [g.width as f64, g.height as f64];
         let brushes = Mutex::new(Brushes { texture: gpu.brushes(1, 1, 1), layers: Vec::new() });
-        Ok(Photo { path: path.to_owned(), src, levels, noise, guide, guide_size, haze: g.haze, brushes, view: Mutex::default(), histogram: Mutex::default() })
+        Ok(Photo { path: path.to_owned(), src, levels, noise, guide, guide_size, haze: g.haze, brushes, lenses: OnceLock::new(), view: Mutex::default(), histogram: Mutex::default() })
     }
 
     pub fn info(&self) -> Info {
@@ -188,7 +193,14 @@ impl Photo {
             gpu: gpu::gpu().map(|g| g.name.clone()).unwrap_or_default(),
             sharpen: if s.is_raw { settings::RAW_SHARPEN } else { 0.0 },
             noise_color: if s.is_raw { settings::RAW_NOISE_COLOR } else { 0.0 },
+            lens: lens::key(s),
+            lens_match: self.lenses().first().filter(|m| m.sure).map(|m| m.name.clone()),
         }
+    }
+
+    /// Seçilebilecek lensler, en olası başta.
+    pub fn lenses(&self) -> &[lens::Match] {
+        self.lenses.get_or_init(|| lens::matches(&self.src))
     }
 
     /// Kırpılmış fotoğrafın tam çözünürlükteki boyutu.
@@ -268,9 +280,11 @@ impl Photo {
         let (kx, ky) = (view.width / view.out_width as f64, view.height / view.out_height as f64);
         // Hedef pikseli -> kaynak pikseli.
         let map = geo.map.map(|m| [m[0] * kx, m[1] * ky, m[0] * view.x + m[1] * view.y + m[2]]);
+        let found: &[lens::Match] = if settings.lens { self.lenses() } else { &[] };
+        let warp = lens::Warp::new(&self.src, settings, found, &geo.map);
         let mut level = (kx.max(ky).max(1.0).log2().floor() as usize).min(self.levels.len());
         let rect = loop {
-            let r = self.tile_rect(&map, view, level);
+            let r = self.tile_rect(&map, &warp, view, level);
             if r.width.max(r.height) <= gpu.max_dim {
                 break r;
             }
@@ -305,7 +319,7 @@ impl Photo {
             params.map[i] =
                 [(map[i][0] / f) as f32, (map[i][1] / f) as f32, (map[i][2] / f - origin[i]) as f32, 0.0];
         }
-        params.map[0][3] = (fine && !geo.aligned()) as u8 as f32;
+        params.map[0][3] = (fine && (!geo.aligned() || warp.moves())) as u8 as f32;
         // Yarım piksellik pay: kenardaki yuvarlama hatası siyah çizgi bırakmasın.
         let edge = |full: u32, i: usize| (full as f64 / f - origin[i] + 0.5) as f32;
         params.bounds = [
@@ -315,6 +329,9 @@ impl Photo {
             edge(self.src.height, 1),
         ];
         let full = [self.src.width as f64, self.src.height as f64];
+        let center: [f64; 2] = std::array::from_fn(|i| full[i] / 2.0 / f - origin[i]);
+        params.center = [center[0], center[1], full[0].hypot(full[1]) / 2.0 / f, 1.0].map(|v| v as f32);
+        params.warp(&warp);
         let g: [f64; 2] = std::array::from_fn(|i| f / full[i] * self.guide_size[i]);
         params.guide = [g[0], g[1], g[0] * origin[0], g[1] * origin[1]].map(|v| v as f32);
         params.view = [kx, ky, view.x, view.y].map(|v| v as f32);
@@ -334,7 +351,7 @@ impl Photo {
     }
 
     /// Görünüm için gereken kaynak bölgesi (örnekleme payıyla).
-    fn tile_rect(&self, map: &[[f64; 3]; 2], view: &View, level: usize) -> TileRect {
+    fn tile_rect(&self, map: &[[f64; 3]; 2], warp: &lens::Warp, view: &View, level: usize) -> TileRect {
         let (lw, lh) = match level {
             0 => (self.src.width, self.src.height),
             l => (self.levels[l - 1].width, self.levels[l - 1].height),
@@ -343,16 +360,36 @@ impl Photo {
         // Komşuluk işlemlerinin en uzağa bakanı; parçalar arasında iz kalmasın.
         let pad = (REACH / f).ceil() + 2.0;
         let (ow, oh) = (view.out_width as f64, view.out_height as f64);
-        let span = |m: &[f64; 3], full: u32| {
-            let c = [m[2], m[0] * ow + m[2], m[1] * oh + m[2], m[0] * ow + m[1] * oh + m[2]];
-            let lo = c.iter().cloned().fold(f64::MAX, f64::min) / f - pad;
-            let hi = c.iter().cloned().fold(f64::MIN, f64::max) / f + pad;
+        let half = [self.src.width as f64 / 2.0, self.src.height as f64 / 2.0];
+        let hd = half[0].hypot(half[1]);
+        // Lens düzeltmesi kenarları büker: ara noktalara da bak.
+        let (n, extra) = if warp.moves() { (16, hd * 0.004 / f) } else { (1, 0.0) };
+        let pad = pad + extra;
+        let mut lo = [f64::MAX; 2];
+        let mut hi = [f64::MIN; 2];
+        for i in 0..=n {
+            for j in 0..=n {
+                let (x, y) = (ow * i as f64 / n as f64, oh * j as f64 / n as f64);
+                let mut p: [f64; 2] = std::array::from_fn(|k| map[k][0] * x + map[k][1] * y + map[k][2]);
+                if warp.moves() {
+                    let q = warp.map(std::array::from_fn(|k| (p[k] - half[k]) / hd));
+                    p = std::array::from_fn(|k| q[k] * hd + half[k]);
+                }
+                for k in 0..2 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        }
+        let span = |k: usize, full: u32| {
+            let lo = lo[k] / f - pad;
+            let hi = hi[k] / f + pad;
             let a = lo.floor().clamp(0.0, full as f64 - 1.0) as u32;
             let b = hi.ceil().clamp(a as f64 + 1.0, full as f64) as u32;
             (a, b - a)
         };
-        let (x, width) = span(&map[0], lw);
-        let (y, height) = span(&map[1], lh);
+        let (x, width) = span(0, lw);
+        let (y, height) = span(1, lh);
         TileRect { level, x, y, width, height }
     }
 

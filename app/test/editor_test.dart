@@ -340,4 +340,21 @@ void main() {
     e.removeMask(0);
     expect(maskName(e.masks, 0), 'Daire 1');
   });
+
+  test('lens seçimi yalnızca aynı lense uygulanır', () async {
+    await e.open((await grey(dir)).path);
+    expect(await e.photo!.lenses(), isEmpty);
+    expect(e.lensName, null);
+    e.setLens(true, pick: 'Nikon|Nikon AF Nikkor 50mm f/1.8D');
+    expect(e.lensName, 'Nikon AF Nikkor 50mm f/1.8D');
+    e.settings = {
+      'lens': true,
+      'lensPick': ['başka lens', 'Nikon|X'],
+      'perspectiveY': 40.0,
+    };
+    expect(e.lensName, null);
+    e.copySettings();
+    expect(e.withCopied({}).keys, ['lens', 'lensPick']);
+    await e.photo!.render(e.settings, _view);
+  });
 }

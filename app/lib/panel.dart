@@ -100,6 +100,17 @@ class Panel extends StatelessWidget {
           child: _sliders(detail),
         ),
         Section(
+          title: 'Lens ve perspektif',
+          editor: editor,
+          keys: lensKeys,
+          child: Column(
+            children: [
+              LensSwitch(editor: editor),
+              _sliders(lensManual),
+            ],
+          ),
+        ),
+        Section(
           title: 'Efektler',
           editor: editor,
           keys: [for (final c in effects) c.key],
@@ -149,6 +160,7 @@ class _SectionState extends State<Section> {
     'Ton eğrisi',
     'Renk karıştırıcı (HSL)',
     'Renk tonlama',
+    'Lens ve perspektif',
     'Efektler',
   };
   bool get _open => !_closed.contains(widget.title);
@@ -299,6 +311,134 @@ class ValueSlider extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Lens veritabanıyla düzeltme.
+class LensSwitch extends StatelessWidget {
+  const LensSwitch({super.key, required this.editor});
+  final Editor editor;
+
+  Future<void> _choose(BuildContext context) async {
+    final photo = editor.photo!;
+    final all = await photo.lenses();
+    if (!context.mounted || editor.photo != photo) return;
+    final id = await showDialog<String>(
+      context: context,
+      builder: (_) => LensDialog(lens: photo.info.lens, choices: all),
+    );
+    if (id != null && editor.photo == photo) editor.setLens(true, pick: id);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final name = editor.lensName;
+    final enabled = editor.busy == null && !editor.showOriginal;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Lens düzeltme', style: TextStyle(fontSize: 14)),
+          subtitle: Text(
+            name ?? 'Lens tanınamadı, listeden seçebilirsin.',
+            style: _small(context),
+          ),
+          value: editor.lens && name != null,
+          onChanged: !enabled
+              ? null
+              : (on) =>
+                    on && name == null ? _choose(context) : editor.setLens(on),
+        ),
+        TextButton(
+          onPressed: enabled ? () => _choose(context) : null,
+          child: Text(name == null ? 'Lens seç' : 'Bu lens değilse seç'),
+        ),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+}
+
+class LensDialog extends StatefulWidget {
+  const LensDialog({super.key, required this.lens, required this.choices});
+  final String lens;
+  final List<LensChoice> choices;
+  @override
+  State<LensDialog> createState() => _LensDialogState();
+}
+
+class _LensDialogState extends State<LensDialog> {
+  String _find = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final words = _find.toLowerCase().split(' ');
+    final shown = [
+      for (final c in widget.choices)
+        if (words.every(c.name.toLowerCase().contains)) c,
+    ];
+    return AlertDialog(
+      title: const Text('Lens seç'),
+      content: SizedBox(
+        width: 460,
+        height: 460,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (widget.lens.isNotEmpty)
+              Text('Fotoğrafta yazan: ${widget.lens}', style: _small(context)),
+            TextField(
+              autofocus: true,
+              decoration: const InputDecoration(
+                prefixIcon: Icon(Icons.search),
+                hintText: 'Ara, örneğin "sigma 17-70"',
+              ),
+              onChanged: (v) => setState(() => _find = v),
+            ),
+            Expanded(
+              child: shown.isEmpty
+                  ? Center(
+                      child: Text(
+                        widget.choices.isEmpty
+                            ? 'Bu kamera için kayıtlı lens yok. Aşağıdaki '
+                                  'kaydırıcılarla elle düzeltebilirsin.'
+                            : 'Bulunamadı',
+                        textAlign: TextAlign.center,
+                      ),
+                    )
+                  : Material(
+                      type: MaterialType.transparency,
+                      child: ListView(
+                        children: [
+                          for (final c in shown)
+                            ListTile(
+                              dense: true,
+                              title: Text(c.name),
+                              subtitle: c.sure
+                                  ? const Text('Fotoğrafla uyuşuyor')
+                                  : null,
+                              onTap: () => Navigator.pop(context, c.id),
+                            ),
+                        ],
+                      ),
+                    ),
+            ),
+            Text(
+              'Lens ölçümleri: Lensfun projesi (CC BY-SA 3.0)',
+              style: _small(context),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Vazgeç'),
+        ),
+      ],
     );
   }
 }
