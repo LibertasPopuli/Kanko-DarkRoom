@@ -9,12 +9,14 @@ Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
 - `engine/`: Rust motoru. LibRaw ile RAW açar, bütün renk işlemlerini wgpu ile ekran kartında yapar.
   - `src/develop.wgsl`: renk ve ton işlemleri
   - `src/color.rs`: Kelvin/ton modeli
+  - `src/geometry.rs`, `src/curve.rs`: kırpma/döndürme ve ton eğrisi
   - `src/ffi.rs`: uygulamanın çağırdığı C arayüzü
 - `app/`: Flutter arayüzü. `hook/build.dart` motoru her derlemede kendiliğinden derler.
 
 Veri kamera renk uzayında 16 bit doğrusal tutulur, GPU'da kayan noktayla işlenir ve ancak
-en sonda 8 bit sRGB'ye çevrilir. Düzenleme küçültülmüş önizlemede, dışa aktarma tam
-çözünürlükte ve parça parça yapılır. Orijinal dosyaya hiç yazılmaz.
+en sonda 8 bit sRGB'ye çevrilir. Ekranda yalnızca görünen bölge, uygun boyda işlenir;
+dışa aktarma tam çözünürlükte ve parça parça yapılır. Ayarlar uygulamanın veri klasöründe,
+fotoğrafın içeriğine göre saklanır (`app/lib/store.dart`). Orijinal dosyaya hiç yazılmaz.
 
 ## Çalıştırma
 

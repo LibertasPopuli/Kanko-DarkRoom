@@ -4,40 +4,74 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
+import 'crop.dart';
 import 'engine.dart';
+import 'store.dart';
 
-/// Bir kaydırıcının tanımı. [key], motordaki Settings alanının adıdır.
+/// Bir kaydırıcının tanımı. [key], motordaki Settings alanının adıdır;
+/// [index] verilirse alan 8 renklik bir listedir (HSL).
 class Control {
-  const Control(this.key, this.label, this.min, this.max, {this.digits = 0});
+  const Control(
+    this.key,
+    this.label,
+    this.min,
+    this.max, {
+    this.digits = 0,
+    this.index,
+  });
   final String key, label;
   final double min, max;
   final int digits;
+  final int? index;
 }
 
 const temp = Control('temp', 'Sıcaklık', 2000, 15000);
 const tint = Control('tint', 'Ton', -150, 150);
+const angle = Control('angle', 'Ufuk düzeltme', -45, 45, digits: 1);
 
-const sections = <String, List<Control>>{
-  'Beyaz dengesi': [temp, tint],
-  'Işık': [
-    Control('exposure', 'Pozlama', -5, 5, digits: 2),
-    Control('contrast', 'Kontrast', -100, 100),
-    Control('highlights', 'Açık bölgeler', -100, 100),
-    Control('shadows', 'Gölgeler', -100, 100),
-    Control('whites', 'Beyazlar', -100, 100),
-    Control('blacks', 'Siyahlar', -100, 100),
-  ],
-  'Renk': [
-    Control('vibrance', 'Canlılık', -100, 100),
-    Control('saturation', 'Doygunluk', -100, 100),
-  ],
-};
+const whiteBalance = [temp, tint];
+const light = [
+  Control('exposure', 'Pozlama', -5, 5, digits: 2),
+  Control('contrast', 'Kontrast', -100, 100),
+  Control('highlights', 'Açık bölgeler', -100, 100),
+  Control('shadows', 'Gölgeler', -100, 100),
+  Control('whites', 'Beyazlar', -100, 100),
+  Control('blacks', 'Siyahlar', -100, 100),
+];
+const colour = [
+  Control('vibrance', 'Canlılık', -100, 100),
+  Control('saturation', 'Doygunluk', -100, 100),
+];
+const hslColours = [
+  ('Kırmızı', ui.Color(0xFFE5484D)),
+  ('Turuncu', ui.Color(0xFFF08A3C)),
+  ('Sarı', ui.Color(0xFFE8CF45)),
+  ('Yeşil', ui.Color(0xFF4DB564)),
+  ('Turkuaz', ui.Color(0xFF3CC3C3)),
+  ('Mavi', ui.Color(0xFF4A7DE8)),
+  ('Mor', ui.Color(0xFF8E5CE0)),
+  ('Eflatun', ui.Color(0xFFD957B8)),
+];
+
+/// "Önce" görünümünde korunan, renge dokunmayan alanlar.
+const _geometry = {'crop', 'angle', 'rotate', 'flip'};
+
+/// Ekrana çizilecek hazır görüntü ve neyi gösterdiği.
+class RenderedFrame {
+  RenderedFrame(this.image, this.view, this.outputSize);
+  final ui.Image image;
+  final ViewSpec view;
+  final ui.Size outputSize;
+}
 
 /// Açık fotoğraf, ayarları ve önizlemesi.
 class Editor extends ChangeNotifier {
+  Editor({EditStore? store}) : _store = store ?? EditStore();
+  final EditStore _store;
+
   Photo? photo;
   Settings settings = {};
-  ui.Image? image;
+  RenderedFrame? frame;
   Uint32List? histogram;
   Duration? frameTime;
   String? error;
@@ -48,7 +82,9 @@ class Editor extends ChangeNotifier {
   bool _dirty = false;
   bool _rendering = false;
   bool _disposed = false;
+  ViewSpec? _view;
 
+  bool get ready => photo != null && busy == null;
   bool get edited => settings.isNotEmpty;
   bool get showOriginal => _showOriginal;
   set showOriginal(bool v) {
@@ -57,38 +93,276 @@ class Editor extends ChangeNotifier {
     _refresh();
   }
 
+  // ---- Değerler ----
+
   double defaultOf(Control c) => switch (c.key) {
     'temp' => photo?.info.temp ?? 6500,
     'tint' => photo?.info.tint ?? 0,
     _ => 0,
   };
-  double valueOf(Control c) => settings[c.key] ?? defaultOf(c);
+  double valueOf(Control c) {
+    final v = settings[c.key];
+    if (v == null) return defaultOf(c);
+    return ((c.index == null ? v : (v as List)[c.index!]) as num).toDouble();
+  }
 
+  /// Kaydırma sırasında sürekli çağrılır; [endGesture]'a kadar olan
+  /// değişiklikler tek geri alma adımı sayılır.
   void set(Control c, double v) {
-    settings = {...settings, c.key: v};
-    _refresh();
+    if (c.key == 'angle') return _setAngle(v);
+    _apply(_with(c, v), gesture: '${c.key}${c.index ?? ''}');
   }
 
   void reset(Control c) {
-    settings = {...settings}..remove(c.key);
-    _refresh();
+    if (c.key == 'angle') {
+      _setAngle(0);
+    } else if (c.index != null) {
+      _apply(_with(c, 0));
+    } else {
+      _apply({...settings}..remove(c.key));
+    }
+    endGesture();
+  }
+
+  Settings _with(Control c, double v) {
+    if (c.index == null) return {...settings, c.key: v};
+    final list = [
+      for (final x in settings[c.key] as List? ?? List.filled(8, 0))
+        (x as num).toDouble(),
+    ];
+    list[c.index!] = v;
+    if (list.every((x) => x == 0)) return {...settings}..remove(c.key);
+    return {...settings, c.key: list};
   }
 
   void resetAll() {
-    settings = {};
+    _apply({});
+    endGesture();
+  }
+
+  /// Bir bölümün ayarlarını tek adımda sıfırlar.
+  void resetKeys(Iterable<String> keys) {
+    final s = {...settings};
+    keys.forEach(s.remove);
+    _apply(s);
+    endGesture();
+  }
+
+  List<List<double>> curvePoints(String channel) {
+    final c = settings['curve'] as Map?;
+    final p = c?[channel] as List?;
+    if (p == null || p.isEmpty) {
+      return [
+        [0, 0],
+        [1, 1],
+      ];
+    }
+    return [
+      for (final q in p) [for (final v in q as List) (v as num).toDouble()],
+    ];
+  }
+
+  void setCurve(String channel, List<List<double>> points) {
+    final c = Map<String, Object>.from(settings['curve'] as Map? ?? {});
+    final line =
+        points.length == 2 &&
+        listEquals(points[0], [0, 0]) &&
+        listEquals(points[1], [1, 1]);
+    line ? c.remove(channel) : c[channel] = points;
+    final s = {...settings};
+    c.isEmpty ? s.remove('curve') : s['curve'] = c;
+    _apply(s, gesture: 'curve$channel');
+  }
+
+  // ---- Kırpma ----
+
+  bool _cropping = false;
+  bool get cropping => _cropping;
+  set cropping(bool v) {
+    if (v == _cropping || photo == null) return;
+    _cropping = v;
+    _showOriginal = false;
+    notifyListeners();
+  }
+
+  /// Kilitli en/boy (piksel); null serbest.
+  double? cropAspect;
+  ui.Rect? _angleBase;
+
+  double get _angle => (settings['angle'] as num?)?.toDouble() ?? 0;
+  int get _rotate => (settings['rotate'] as num?)?.toInt() ?? 0;
+  bool get _flip => settings['flip'] == true;
+
+  /// 90° döndürülmüş, kırpılmamış çerçeve.
+  ui.Size get frameSize {
+    final i = photo!.info;
+    final s = ui.Size(i.width.toDouble(), i.height.toDouble());
+    return _rotate.isOdd ? s.flipped : s;
+  }
+
+  ui.Rect? get _storedCrop {
+    final c = settings['crop'] as List?;
+    if (c == null) return null;
+    double v(int i) => (c[i] as num).toDouble();
+    return ui.Rect.fromLTWH(v(0), v(1), v(2), v(3));
+  }
+
+  ui.Rect get crop => fitCrop(frameSize, _angle, _storedCrop ?? fullCrop);
+
+  /// Dışa aktarılacak piksel boyutu.
+  ui.Size get outputSize {
+    final f = frameSize, c = crop;
+    double px(double v) => v.roundToDouble().clamp(1, double.infinity);
+    return ui.Size(px(c.width * f.width), px(c.height * f.height));
+  }
+
+  Settings _withCrop(Settings s, ui.Rect? r) {
+    final full = r == null || (r.width > 1 - 1e-6 && r.height > 1 - 1e-6);
+    if (full) return {...s}..remove('crop');
+    return {
+      ...s,
+      'crop': [r.left, r.top, r.width, r.height],
+    };
+  }
+
+  void setCrop(ui.Rect r) => _apply(_withCrop(settings, r), gesture: 'crop');
+
+  void setAspect(double? aspect) {
+    cropAspect = aspect;
+    if (aspect == null) return notifyListeners();
+    _apply(
+      _withCrop(settings, cropWithAspect(fullCrop, frameSize, _angle, aspect)),
+    );
+    endGesture();
+  }
+
+  void _setAngle(double v) {
+    // Sürükleme boyunca başlangıçtaki kırpma esas alınır; açı geri
+    // getirilince çerçeve de eski boyuna döner.
+    if (_gesture != 'angle') _angleBase = _storedCrop;
+    final base = _angleBase;
+    final s = {...settings, 'angle': v};
+    if (v == 0) s.remove('angle');
+    _apply(
+      base == null ? s : _withCrop(s, fitCrop(frameSize, v, base)),
+      gesture: 'angle',
+    );
+  }
+
+  void rotate({required bool clockwise}) {
+    final c = _storedCrop;
+    final turned = c == null
+        ? null
+        : clockwise
+        ? ui.Rect.fromLTWH(1 - c.bottom, c.left, c.height, c.width)
+        : ui.Rect.fromLTWH(c.top, 1 - c.right, c.height, c.width);
+    // Çevirme döndürmeden sonra uygulandığı için çevrilmişken yön terstir.
+    final q = (_rotate + (clockwise != _flip ? 1 : 3)) % 4;
+    final s = {..._withCrop(settings, turned), 'rotate': q};
+    if (q == 0) s.remove('rotate');
+    if (cropAspect case final a?) cropAspect = 1 / a;
+    _apply(s);
+    endGesture();
+  }
+
+  void flip() {
+    final c = _storedCrop;
+    final s = _withCrop(
+      settings,
+      c == null
+          ? null
+          : ui.Rect.fromLTWH(1 - c.right, c.top, c.width, c.height),
+    );
+    _flip ? s.remove('flip') : s['flip'] = true;
+    if (_angle != 0) s['angle'] = -_angle;
+    _apply(s);
+    endGesture();
+  }
+
+  void resetGeometry() {
+    cropAspect = null;
+    resetKeys(_geometry);
+  }
+
+  // ---- Geri alma ----
+
+  final _undo = <Settings>[], _redo = <Settings>[];
+  String? _gesture;
+  bool get canUndo => _undo.isNotEmpty;
+  bool get canRedo => _redo.isNotEmpty;
+
+  void _apply(Settings next, {String? gesture}) {
+    if (gesture == null || gesture != _gesture) {
+      _undo.add(settings);
+      if (_undo.length > 200) _undo.removeAt(0);
+    }
+    _gesture = gesture;
+    _redo.clear();
+    settings = next;
+    _saveSoon();
     _refresh();
+  }
+
+  void endGesture() => _gesture = null;
+  void undo() => _step(_undo, _redo);
+  void redo() => _step(_redo, _undo);
+  void _step(List<Settings> from, List<Settings> to) {
+    if (from.isEmpty || busy != null) return;
+    to.add(settings);
+    settings = from.removeLast();
+    endGesture();
+    _saveSoon();
+    _refresh();
+  }
+
+  // ---- Kayıt ----
+
+  String? _key;
+  Timer? _saveTimer;
+  Future<void> _saving = Future.value();
+
+  void _saveSoon() {
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 500), () => flush());
+  }
+
+  /// Bekleyen kaydı hemen yazar. Yazmalar sıraya girer, birbirini ezmez.
+  Future<void> flush() {
+    final key = _key, p = photo;
+    if (_saveTimer != null && key != null && p != null) {
+      _saveTimer!.cancel();
+      _saveTimer = null;
+      final s = settings;
+      _saving = _saving.then((_) => _store.save(key, p.path, s)).catchError((
+        Object e,
+      ) {
+        error = 'Ayarlar kaydedilemedi: $e';
+        if (!_disposed) notifyListeners();
+      });
+    }
+    return _saving;
   }
 
   Future<void> open(String path) => _task('Fotoğraf açılıyor…', () async {
     final next = await Photo.open(path);
+    await flush();
+    final key = await EditStore.fingerprint(path);
+    final saved = await _store.load(key);
     final old = photo;
     photo = next;
-    settings = {};
-    image?.dispose();
-    image = null;
+    _key = key;
+    settings = saved;
+    _undo.clear();
+    _redo.clear();
+    endGesture();
+    _cropping = false;
+    _showOriginal = false;
+    cropAspect = null;
+    _view = null;
+    frame?.image.dispose();
+    frame = null;
     histogram = null;
     unawaited(old?.close());
-    _refresh();
   });
 
   Future<bool> export(String path) => _task(
@@ -103,19 +377,35 @@ class Editor extends ChangeNotifier {
     busy = label;
     error = null;
     notifyListeners();
+    String? failure;
     try {
       await job();
     } catch (e) {
-      error = '$e';
+      failure = error = '$e';
     }
     busy = null;
     if (!_disposed) notifyListeners();
-    return error == null;
+    return failure == null;
+  }
+
+  // ---- Önizleme ----
+
+  /// Görüntü alanı neyi göstermek istediğini bildirir. Çizim sırasında
+  /// çağrılabilir; dinleyicileri hemen uyarmaz.
+  void setView(ViewSpec v) {
+    if (v == _view) return;
+    _view = v;
+    _dirty = true;
+    if (!_rendering) scheduleMicrotask(_start);
   }
 
   void _refresh() {
     _dirty = true;
     notifyListeners();
+    _start();
+  }
+
+  void _start() {
     if (!_rendering) unawaited(_loop());
   }
 
@@ -123,19 +413,28 @@ class Editor extends ChangeNotifier {
   /// sonuncusu çizilir. Kaydırıcı hızlı oynatılınca kuyruk birikmez.
   Future<void> _loop() async {
     _rendering = true;
-    while (_dirty && !_disposed && photo != null) {
+    while (_dirty && !_disposed && photo != null && _view != null) {
       _dirty = false;
-      final p = photo!;
+      final p = photo!, view = _view!;
+      final size = view.uncropped ? frameSize : outputSize;
       final watch = Stopwatch()..start();
       try {
-        final f = await p.render(_showOriginal ? const {} : settings);
-        final next = await _decode(f.pixels, p.info);
+        final f = await p.render(
+          _showOriginal
+              ? {
+                  for (final e in settings.entries)
+                    if (_geometry.contains(e.key)) e.key: e.value,
+                }
+              : settings,
+          view,
+        );
+        final next = await _decode(f.pixels, view);
         if (_disposed || photo != p) {
           next.dispose();
           continue;
         }
-        image?.dispose();
-        image = next;
+        frame?.image.dispose();
+        frame = RenderedFrame(next, view, size);
         histogram = f.histogram;
         frameTime = watch.elapsed;
       } catch (e) {
@@ -147,12 +446,12 @@ class Editor extends ChangeNotifier {
     _rendering = false;
   }
 
-  static Future<ui.Image> _decode(Uint8List px, PhotoInfo i) {
+  static Future<ui.Image> _decode(Uint8List px, ViewSpec v) {
     final c = Completer<ui.Image>();
     ui.decodeImageFromPixels(
       px,
-      i.previewWidth,
-      i.previewHeight,
+      v.width,
+      v.height,
       ui.PixelFormat.rgba8888,
       c.complete,
     );
@@ -162,7 +461,8 @@ class Editor extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    image?.dispose();
+    unawaited(flush());
+    frame?.image.dispose();
     unawaited(photo?.close());
     super.dispose();
   }

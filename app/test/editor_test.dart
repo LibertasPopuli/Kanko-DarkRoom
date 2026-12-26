@@ -3,7 +3,10 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:negatif/crop.dart';
 import 'package:negatif/editor.dart';
+import 'package:negatif/engine.dart';
+import 'package:negatif/store.dart';
 
 Future<void> settle(Editor e, bool Function() done) async {
   for (var i = 0; i < 400 && !done(); i++) {
@@ -21,6 +24,9 @@ Future<File> grey(Directory dir) async {
     ..writeAsBytesSync(png!.buffer.asUint8List());
 }
 
+const _view = ViewSpec(ui.Rect.fromLTWH(0, 0, 64, 48), 64, 48);
+const exposure = Control('exposure', '', -5, 5);
+
 /// Histogramdaki kırmızı kanalın ortalaması.
 double red(Editor e) {
   var sum = 0, n = 0;
@@ -37,9 +43,10 @@ void main() {
   late Editor e;
   setUp(() {
     dir = Directory.systemTemp.createTempSync('negatif');
-    e = Editor();
+    e = Editor(store: EditStore(Directory('${dir.path}/kayit')));
   });
-  tearDown(() {
+  tearDown(() async {
+    await e.flush();
     e.dispose();
     dir.deleteSync(recursive: true);
   });
@@ -49,10 +56,10 @@ void main() {
       final src = await grey(dir);
       final before = src.readAsBytesSync();
       await e.open(src.path);
+      e.setView(_view);
       await settle(e, () => e.histogram != null);
       expect(red(e), closeTo(128, 1));
 
-      const exposure = Control('exposure', '', -5, 5);
       // Hızlı sürükleme: son değer kazanmalı.
       for (var v = 0.0; v <= 2; v += 0.05) {
         e.set(exposure, v);
@@ -81,5 +88,112 @@ void main() {
       expect(e.error, contains('RAW açılamadı'));
       expect(e.photo, same(photo));
     });
+  });
+
+  testWidgets('ayarlar kaydedilir, dosya taşınsa da geri gelir', (t) async {
+    await t.runAsync(() async {
+      final src = await grey(dir);
+      await e.open(src.path);
+      e.set(exposure, 1.5);
+      e.set(const Control('sat', '', -100, 100, index: 5), -40);
+      e.setCurve('rgb', [
+        [0, 0],
+        [0.5, 0.6],
+        [1, 1],
+      ]);
+      e.setCrop(const ui.Rect.fromLTWH(0.25, 0.25, 0.5, 0.5));
+      await e.flush();
+      final saved = e.settings;
+
+      final moved = src.renameSync('${dir.path}/baska-ad.png');
+      final again = Editor(store: EditStore(Directory('${dir.path}/kayit')));
+      await again.open(moved.path);
+      expect(again.settings, saved);
+      expect(again.outputSize, const ui.Size(32, 24));
+      again.resetAll();
+      await again.flush();
+      expect(Directory('${dir.path}/kayit').listSync(), isEmpty);
+      again.dispose();
+    });
+  });
+
+  testWidgets('geri al: bir sürükleme tek adımdır', (t) async {
+    await t.runAsync(() async {
+      await e.open((await grey(dir)).path);
+      for (var v = 0.0; v < 1; v += 0.1) {
+        e.set(exposure, v);
+      }
+      e.endGesture();
+      e.set(exposure, 2);
+      e.endGesture();
+      e.undo();
+      expect(e.valueOf(exposure), closeTo(0.9, 0.11));
+      e.undo();
+      expect(e.edited, isFalse);
+      expect(e.canUndo, isFalse);
+      e.redo();
+      e.redo();
+      expect(e.valueOf(exposure), 2);
+      e.undo();
+      e.set(exposure, 3);
+      expect(e.canRedo, isFalse);
+    });
+  });
+
+  testWidgets('döndürme ve çevirme kırpılan bölgeyi korur', (t) async {
+    await t.runAsync(() async {
+      await e.open((await grey(dir)).path);
+      const crop = ui.Rect.fromLTWH(0, 0, 0.5, 0.25);
+      e.setCrop(crop);
+      e.rotate(clockwise: true);
+      expect(e.crop, const ui.Rect.fromLTWH(0.75, 0, 0.25, 0.5));
+      expect(e.outputSize, const ui.Size(12, 32));
+      e.flip();
+      expect(e.crop.left, 0);
+      e.flip();
+      e.rotate(clockwise: false);
+      expect(e.crop, crop);
+      expect(e.settings.keys, ['crop']);
+
+      // Açı verip geri alınca çerçeve eski boyuna döner.
+      e.set(angle, 20);
+      e.set(angle, 40);
+      expect(e.crop.width, lessThan(crop.width));
+      e.set(angle, 0);
+      expect(e.crop, crop);
+    });
+  });
+
+  test('kırpma çerçevesi fotoğrafın dışına çıkmaz', () {
+    const frame = ui.Size(600, 400);
+    for (final deg in [0.0, 12.0, -30.0]) {
+      for (final aspect in [null, 1.0, 1.5]) {
+        for (final x in [-1, 0, 1]) {
+          for (final y in [-1, 0, 1]) {
+            for (final d in const [ui.Offset(2, 2), ui.Offset(-2, 1)]) {
+              final start = cropWithAspect(fullCrop, frame, deg, aspect ?? 1.2);
+              final r = dragCrop(
+                start,
+                (x: x, y: y),
+                d,
+                frame: frame,
+                angle: deg,
+                aspect: aspect,
+              );
+              final fit = fitCrop(frame, deg, r);
+              expect(fit.width, closeTo(r.width, 1e-5));
+              expect(r.width, greaterThan(0.01));
+              expect(r.height, greaterThan(0.01));
+              if (aspect != null) {
+                expect(
+                  r.width * frame.width / (r.height * frame.height),
+                  closeTo(aspect, 1e-3),
+                );
+              }
+            }
+          }
+        }
+      }
+    }
   });
 }

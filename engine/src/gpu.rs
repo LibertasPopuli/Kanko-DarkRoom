@@ -11,15 +11,21 @@ pub struct Gpu {
     pub max_dim: u32,
 }
 
-/// Bir görüntü parçası için GPU kaynakları; aynı boyutta yeniden kullanılır.
-pub struct Surface {
+/// GPU'ya yüklenmiş kaynak parçası.
+pub struct Tile {
     pub width: u32,
     pub height: u32,
-    source: wgpu::Texture,
-    target: wgpu::Texture,
+    texture: wgpu::Texture,
     uniform: wgpu::Buffer,
-    readback: wgpu::Buffer,
     bind: wgpu::BindGroup,
+}
+
+/// İşlenen görüntünün yazıldığı hedef; aynı boyutta yeniden kullanılır.
+pub struct Target {
+    pub width: u32,
+    pub height: u32,
+    texture: wgpu::Texture,
+    readback: wgpu::Buffer,
     stride: u32,
 }
 
@@ -53,7 +59,7 @@ impl Gpu {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Uint,
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -99,60 +105,74 @@ impl Gpu {
         Ok(Gpu { device, queue, pipeline, layout, name: format!("{} ({:?})", info.name, info.backend), max_dim })
     }
 
-    pub fn surface(&self, width: u32, height: u32) -> Surface {
-        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        let tex = |format, usage| {
-            self.device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-        };
+    fn texture(&self, width: u32, height: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    fn buffer(&self, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false })
+    }
+
+    pub fn tile(&self, width: u32, height: u32) -> Tile {
         use wgpu::{BufferUsages as B, TextureUsages as T};
-        let source = tex(wgpu::TextureFormat::Rgba16Float, T::TEXTURE_BINDING | T::COPY_DST);
-        let target = tex(wgpu::TextureFormat::Rgba8Unorm, T::RENDER_ATTACHMENT | T::COPY_SRC);
-        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buf = |size, usage| {
-            self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false })
-        };
-        let uniform = buf(std::mem::size_of::<Params>() as u64, B::UNIFORM | B::COPY_DST);
-        let readback = buf(stride as u64 * height as u64, B::MAP_READ | B::COPY_DST);
+        let texture =
+            self.texture(width, height, wgpu::TextureFormat::Rgba16Uint, T::TEXTURE_BINDING | T::COPY_DST);
+        let uniform = self.buffer(std::mem::size_of::<Params>() as u64, B::UNIFORM | B::COPY_DST);
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&source.create_view(&Default::default())),
+                    resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())),
                 },
                 wgpu::BindGroupEntry { binding: 1, resource: uniform.as_entire_binding() },
             ],
         });
-        Surface { width, height, source, target, uniform, readback, bind, stride }
+        Tile { width, height, texture, uniform, bind }
     }
 
-    /// `pixels`: RGBA half-float, sıkışık satırlar.
-    pub fn upload(&self, s: &Surface, pixels: &[half::f16]) {
+    pub fn target(&self, width: u32, height: u32) -> Target {
+        use wgpu::{BufferUsages as B, TextureUsages as T};
+        let texture =
+            self.texture(width, height, wgpu::TextureFormat::Rgba8Unorm, T::RENDER_ATTACHMENT | T::COPY_SRC);
+        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = self.buffer(stride as u64 * height as u64, B::MAP_READ | B::COPY_DST);
+        Target { width, height, texture, readback, stride }
+    }
+
+    /// `pixels`: RGBA, 16 bit, sıkışık satırlar.
+    pub fn upload(&self, t: &Tile, pixels: &[u16]) {
         self.queue.write_texture(
-            s.source.as_image_copy(),
+            t.texture.as_image_copy(),
             bytemuck::cast_slice(pixels),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(s.width * 8), rows_per_image: None },
-            s.source.size(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.width * 8), rows_per_image: None },
+            t.texture.size(),
         );
     }
 
     /// Görüntüyü işler; her satırı (RGBA8) sırayla `row` fonksiyonuna verir.
-    pub fn render(&self, s: &Surface, params: &Params, mut row: impl FnMut(usize, &[u8])) -> Result<(), String> {
-        self.queue.write_buffer(&s.uniform, 0, bytemuck::bytes_of(params));
+    pub fn render(
+        &self,
+        t: &Tile,
+        s: &Target,
+        params: &Params,
+        mut row: impl FnMut(usize, &[u8]),
+    ) -> Result<(), String> {
+        self.queue.write_buffer(&t.uniform, 0, bytemuck::bytes_of(params));
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
-            let view = s.target.create_view(&Default::default());
+            let view = s.texture.create_view(&Default::default());
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
@@ -166,16 +186,16 @@ impl Gpu {
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &s.bind, &[]);
+            pass.set_bind_group(0, &t.bind, &[]);
             pass.draw(0..3, 0..1);
         }
         enc.copy_texture_to_buffer(
-            s.target.as_image_copy(),
+            s.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &s.readback,
                 layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(s.stride), rows_per_image: None },
             },
-            s.target.size(),
+            s.texture.size(),
         );
         self.queue.submit([enc.finish()]);
         let (tx, rx) = std::sync::mpsc::channel();

@@ -4,9 +4,12 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ffi';
+import 'dart:ffi' hide Size;
+import 'dart:ffi' as ffi show Size;
 import 'dart:isolate';
+import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' show Rect, Size;
 
 import 'package:ffi/ffi.dart';
 
@@ -24,14 +27,16 @@ external void _freeString(Pointer<Utf8> s);
   Bool Function(
     Pointer<Void>,
     Pointer<Utf8>,
+    Pointer<Utf8>,
     Pointer<Uint8>,
-    Size,
+    ffi.Size,
     Pointer<Uint32>,
   )
 >(symbol: 'ng_render')
 external bool _render(
   Pointer<Void> photo,
   Pointer<Utf8> json,
+  Pointer<Utf8> view,
   Pointer<Uint8> out,
   int len,
   Pointer<Uint32> hist,
@@ -46,6 +51,15 @@ external bool _exportJpeg(
   int quality,
 );
 
+@Native<Void Function(Double, Double, Double, Pointer<Double>)>(
+  symbol: 'ng_fit_crop',
+)
+external void _fitCrop(double w, double h, double angle, Pointer<Double> rect);
+@Native<Void Function(Pointer<Double>, ffi.Size, Pointer<Float>)>(
+  symbol: 'ng_curve',
+)
+external void _curve(Pointer<Double> points, int n, Pointer<Float> out);
+
 class EngineException implements Exception {
   EngineException(this.message);
   final String message;
@@ -57,8 +71,6 @@ class PhotoInfo {
   PhotoInfo(Map<String, dynamic> j)
     : width = j['width'],
       height = j['height'],
-      previewWidth = j['previewWidth'],
-      previewHeight = j['previewHeight'],
       isRaw = j['isRaw'],
       damaged = j['damaged'],
       camera = j['camera'],
@@ -70,7 +82,7 @@ class PhotoInfo {
       tint = (j['tint'] as num).toDouble(),
       gpu = j['gpu'];
 
-  final int width, height, previewWidth, previewHeight;
+  final int width, height;
   final bool isRaw;
 
   /// Dosyanın bir kısmı okunamadı.
@@ -80,7 +92,59 @@ class PhotoInfo {
 }
 
 typedef Frame = ({Uint8List pixels, Uint32List histogram});
-typedef Settings = Map<String, double>;
+
+/// Motordaki Settings yapısının JSON karşılığı; yalnızca değişmiş alanlar
+/// bulunur. Yerinde değiştirilmez, hep kopyalanır.
+typedef Settings = Map<String, Object>;
+
+/// Çıktının hangi bölgesinin ([rect], çıktı pikseli) hangi boyutta çizileceği.
+class ViewSpec {
+  const ViewSpec(this.rect, this.width, this.height, {this.uncropped = false});
+  final Rect rect;
+  final int width, height;
+
+  /// Kırpma ekranı: tüm çerçeveyi göster.
+  final bool uncropped;
+
+  Map<String, Object> toJson() => {
+    'x': rect.left,
+    'y': rect.top,
+    'width': rect.width,
+    'height': rect.height,
+    'outWidth': width,
+    'outHeight': height,
+    'uncropped': uncropped,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is ViewSpec &&
+      other.rect == rect &&
+      other.width == width &&
+      other.height == height &&
+      other.uncropped == uncropped;
+  @override
+  int get hashCode => Object.hash(rect, width, height, uncropped);
+}
+
+/// Kırpmayı (0..1) ufuk açısı uygulanmış çerçevenin içine sığdırır.
+Rect fitCrop(Size frame, double angle, Rect r) => using((a) {
+  final p = a<Double>(4);
+  p.asTypedList(4).setAll(0, [r.left, r.top, r.width, r.height]);
+  _fitCrop(frame.width, frame.height, angle, p);
+  return Rect.fromLTWH(p[0], p[1], p[2], p[3]);
+});
+
+/// Ton eğrisinin 256 örneği (0..1).
+Float32List sampleCurve(List<List<double>> points) => using((a) {
+  final p = a<Double>(math.max(points.length, 1) * 2), out = a<Float>(256);
+  for (var i = 0; i < points.length; i++) {
+    p[i * 2] = points[i][0];
+    p[i * 2 + 1] = points[i][1];
+  }
+  _curve(p, points.length, out);
+  return Float32List.fromList(out.asTypedList(256));
+});
 
 /// Açık bir fotoğraf. İşler sırayla yürür, bu yüzden [close] süren işi bölmez.
 class Photo {
@@ -94,10 +158,10 @@ class Photo {
     return Photo._(handle, path, PhotoInfo(jsonDecode(json)));
   }
 
-  Future<Frame> render(Settings settings) async {
-    final h = _handle, len = info.previewWidth * info.previewHeight * 4;
-    final json = jsonEncode(settings);
-    final (data, hist) = await _Worker.run(() => _renderJob(h, json, len));
+  Future<Frame> render(Settings settings, ViewSpec view) async {
+    final h = _handle, len = view.width * view.height * 4;
+    final json = jsonEncode(settings), v = jsonEncode(view);
+    final (data, hist) = await _Worker.run(() => _renderJob(h, json, v, len));
     return (pixels: data.materialize().asUint8List(), histogram: hist);
   }
 
@@ -124,22 +188,27 @@ Never _fail() => throw EngineException(_lastError().toDartString());
   return (photo.address, json);
 });
 
-(TransferableTypedData, Uint32List) _renderJob(int h, String json, int len) =>
-    using((a) {
-      final out = a<Uint8>(len), hist = a<Uint32>(768);
-      final ok = _render(
-        Pointer.fromAddress(h),
-        json.toNativeUtf8(allocator: a),
-        out,
-        len,
-        hist,
-      );
-      if (!ok) _fail();
-      return (
-        TransferableTypedData.fromList([out.asTypedList(len)]),
-        Uint32List.fromList(hist.asTypedList(768)),
-      );
-    });
+(TransferableTypedData, Uint32List) _renderJob(
+  int h,
+  String json,
+  String view,
+  int len,
+) => using((a) {
+  final out = a<Uint8>(len), hist = a<Uint32>(768);
+  final ok = _render(
+    Pointer.fromAddress(h),
+    json.toNativeUtf8(allocator: a),
+    view.toNativeUtf8(allocator: a),
+    out,
+    len,
+    hist,
+  );
+  if (!ok) _fail();
+  return (
+    TransferableTypedData.fromList([out.asTypedList(len)]),
+    Uint32List.fromList(hist.asTypedList(768)),
+  );
+});
 
 void _exportJob(int h, String json, String path, int quality) => using((a) {
   final ok = _exportJpeg(

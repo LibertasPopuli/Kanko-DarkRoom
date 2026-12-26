@@ -1,5 +1,5 @@
 //! Düzenleme ayarları ve bunların GPU parametrelerine çevrilmesi.
-use crate::color;
+use crate::{color, curve};
 use crate::decode::Source;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,28 @@ pub struct Settings {
     pub blacks: f64,
     pub saturation: f64,
     pub vibrance: f64,
+    /// Renk bazlı ayarlar; sıra: kırmızı, turuncu, sarı, yeşil, turkuaz, mavi, mor, eflatun.
+    pub hue: [f64; 8],
+    pub sat: [f64; 8],
+    pub lum: [f64; 8],
+    pub curve: Curves,
+    /// Bkz. geometry.rs. Yoksa fotoğrafın tamamı (ufuk açısının izin verdiği kadarı).
+    pub crop: Option<[f64; 4]>,
+    /// Ufuk düzeltme, derece; pozitif saat yönü.
+    pub angle: f64,
+    /// Saat yönünde 90° dönüş sayısı.
+    pub rotate: i32,
+    pub flip: bool,
+}
+
+/// Ton eğrisi noktaları ([girdi, çıktı], 0..1). Boş liste düz çizgidir.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Curves {
+    pub rgb: Vec<[f64; 2]>,
+    pub r: Vec<[f64; 2]>,
+    pub g: Vec<[f64; 2]>,
+    pub b: Vec<[f64; 2]>,
 }
 
 #[repr(C)]
@@ -31,6 +53,14 @@ pub struct Params {
     tone: [f32; 4],
     /// siyah, beyaz noktası, saturation, vibrance
     range: [f32; 4],
+    /// hsl açık mı, eğri açık mı
+    flags: [f32; 4],
+    /// Çıktı pikseli -> yüklenen doku pikseli; w: örnekleme (0 çift doğrusal, 1 kübik)
+    pub map: [[f32; 4]; 2],
+    /// Fotoğrafın doku içindeki sınırları (x0, y0, x1, y1); dışı siyah.
+    pub bounds: [f32; 4],
+    hsl: [[f32; 4]; 8],
+    curve: [[f32; 4]; curve::SIZE],
 }
 
 /// RAW'lar için başlangıç pozlaması (EV): kameralar üst bölgeyi korumak için
@@ -62,6 +92,10 @@ impl Settings {
             &color::mul(&color::SRGB_TO_WORK, &src.rgb_cam),
             &color::diag(wb.map(|x| x * g)),
         );
+        let c = &self.curve;
+        let has_curve = [&c.rgb, &c.r, &c.g, &c.b].iter().any(|p| !p.is_empty());
+        let (all, rgb) = (curve::sample(&c.rgb), [&c.r, &c.g, &c.b].map(|p| curve::sample(p)));
+        let has_hsl = [self.hue, self.sat, self.lum].as_flattened().iter().any(|v| *v != 0.0);
         let n = |v: f64| (v / 100.0).clamp(-1.0, 1.0) as f32;
         Params {
             matrix: m.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]),
@@ -77,6 +111,14 @@ impl Settings {
                 n(self.saturation),
                 n(self.vibrance),
             ],
+            flags: [has_hsl as u8 as f32, has_curve as u8 as f32, 0.0, 0.0],
+            map: [[0.0; 4]; 2],
+            bounds: [0.0; 4],
+            hsl: std::array::from_fn(|i| [n(self.hue[i]), n(self.sat[i]), n(self.lum[i]), 0.0]),
+            curve: std::array::from_fn(|i| {
+                let v = |c: usize| curve::eval(&rgb[c], all[i]);
+                [v(0), v(1), v(2), 0.0]
+            }),
         }
     }
 }

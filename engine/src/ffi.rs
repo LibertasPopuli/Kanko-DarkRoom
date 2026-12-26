@@ -1,5 +1,5 @@
 //! Flutter'ın çağırdığı C arayüzü. Hata olursa ayrıntı `ng_last_error`'da.
-use crate::{Photo, Settings};
+use crate::{Photo, Settings, View, curve, geometry};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -80,13 +80,15 @@ pub unsafe extern "C" fn ng_free_string(s: *mut c_char) {
 pub unsafe extern "C" fn ng_render(
     photo: *const Photo,
     json: *const c_char,
+    view: *const c_char,
     out: *mut u8,
     len: usize,
     hist: *mut u32,
 ) -> bool {
     guard(|| {
         let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
-        let h = unsafe { &*photo }.render(&unsafe { settings(json)? }, out)?;
+        let view: View = serde_json::from_str(unsafe { text(view)? }).map_err(|e| e.to_string())?;
+        let h = unsafe { &*photo }.render(&unsafe { settings(json)? }, &view, out)?;
         unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), hist, h.len()) };
         Ok(())
     })
@@ -107,4 +109,23 @@ pub unsafe extern "C" fn ng_export_jpeg(
         unsafe { &*photo }.export_jpeg(&s, Path::new(unsafe { text(path)? }), quality)
     })
     .is_some()
+}
+
+/// Kırpmayı (x, y, genişlik, yükseklik; 0..1) ufuk açısına sığdırır; yerinde değiştirir.
+/// # Safety
+/// `rect` 4 adet f64 olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_fit_crop(width: f64, height: f64, angle: f64, rect: *mut f64) {
+    let r = unsafe { &mut *rect.cast::<geometry::Rect>() };
+    *r = geometry::fit(width, height, angle, *r);
+}
+
+/// Ton eğrisini arayüzde çizmek için örnekler.
+/// # Safety
+/// `points` 2*n adet f64, `out` 256 adet f32 olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_curve(points: *const f64, n: usize, out: *mut f32) {
+    let p = unsafe { std::slice::from_raw_parts(points.cast::<[f64; 2]>(), n) };
+    let c = curve::sample(p);
+    unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), out, c.len()) };
 }
