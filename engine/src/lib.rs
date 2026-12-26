@@ -9,6 +9,7 @@ mod gpu;
 mod guide;
 mod noise;
 mod settings;
+pub mod thumb;
 
 pub use settings::Settings;
 
@@ -98,6 +99,32 @@ pub struct Info {
     /// RAW'da farklı olan başlangıç değerleri.
     pub sharpen: f64,
     pub noise_color: f64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Export {
+    pub quality: u8,
+    /// Uzun kenar en fazla bu kadar piksel; 0 özgün boyut.
+    pub max_edge: u32,
+    pub strip_location: bool,
+}
+impl Default for Export {
+    fn default() -> Self {
+        Export { quality: 92, max_edge: 0, strip_location: false }
+    }
+}
+
+/// Yarıda kesilirse bozuk dosya kalmasın diye önce yanına yazar.
+pub(crate) fn save_atomic(to: &Path, data: &[u8]) -> Result<(), String> {
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, data)
+        .and_then(|_| std::fs::rename(&tmp, to))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Dosya kaydedilemedi: {e}")
+        })
 }
 
 /// R, G, B için 256'şar kutu.
@@ -338,18 +365,24 @@ impl Photo {
         Ok(image::RgbImage::from_raw(w, h, out).unwrap())
     }
 
-    pub fn export_jpeg(&self, settings: &Settings, path: &Path, quality: u8) -> Result<(), String> {
+    pub fn export_jpeg(&self, settings: &Settings, path: &Path, opts: &Export) -> Result<(), String> {
         // Orijinale asla dokunma.
         if let (Ok(a), Ok(b)) = (path.canonicalize(), self.path.canonicalize())
             && a == b
         {
             return Err("Orijinal dosyanın üzerine yazılamaz; başka bir ad seç.".into());
         }
-        let img = self.develop_full(settings)?;
+        let mut img = self.develop_full(settings)?;
+        let long = img.width().max(img.height());
+        if opts.max_edge > 0 && long > opts.max_edge {
+            let px = |v: u32| ((v as f64 * opts.max_edge as f64 / long as f64).round() as u32).max(1);
+            let (w, h) = (px(img.width()), px(img.height()));
+            img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Lanczos3);
+        }
         let mut buf = Vec::new();
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, opts.quality.clamp(1, 100));
         let exif = match &self.src.exif {
-            Some(e) => exif::adapt(e.clone()),
+            Some(e) => exif::adapt(e.clone(), opts.strip_location),
             None if self.src.is_raw => Some(exif::build(&self.src)),
             None => None,
         };
@@ -359,7 +392,7 @@ impl Photo {
         }
         enc.encode_image(&img)
             .map_err(|e| format!("JPEG oluşturulamadı: {e}"))?;
-        std::fs::write(path, buf).map_err(|e| format!("Dosya kaydedilemedi: {e}"))
+        save_atomic(path, &buf)
     }
 }
 

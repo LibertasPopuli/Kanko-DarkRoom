@@ -41,14 +41,14 @@ external bool _render(
   int len,
   Pointer<Uint32> hist,
 );
-@Native<Bool Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Uint8)>(
-  symbol: 'ng_export_jpeg',
-)
+@Native<
+  Bool Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)
+>(symbol: 'ng_export_jpeg')
 external bool _exportJpeg(
   Pointer<Void> photo,
   Pointer<Utf8> json,
   Pointer<Utf8> path,
-  int quality,
+  Pointer<Utf8> options,
 );
 
 @Native<Void Function(Double, Double, Double, Pointer<Double>)>(
@@ -59,6 +59,40 @@ external void _fitCrop(double w, double h, double angle, Pointer<Double> rect);
   symbol: 'ng_curve',
 )
 external void _curve(Pointer<Double> points, int n, Pointer<Float> out);
+
+@Native<Bool Function(Pointer<Utf8>, Pointer<Utf8>)>(symbol: 'ng_thumbnail')
+external bool _thumbnail(Pointer<Utf8> path, Pointer<Utf8> out);
+@Native<Bool Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>)>(
+  symbol: 'ng_save_thumbnail',
+)
+external bool _saveThumbnail(
+  Pointer<Void> photo,
+  Pointer<Utf8> json,
+  Pointer<Utf8> out,
+);
+
+class ExportOptions {
+  const ExportOptions({
+    this.quality = 92,
+    this.maxEdge = 0,
+    this.stripLocation = false,
+  });
+  ExportOptions.fromJson(Map<String, dynamic> j)
+    : quality = j['quality'] as int,
+      maxEdge = j['maxEdge'] as int,
+      stripLocation = j['stripLocation'] as bool;
+  final int quality;
+
+  /// Uzun kenar en fazla bu kadar piksel; 0 özgün boyut.
+  final int maxEdge;
+  final bool stripLocation;
+
+  Map<String, Object> toJson() => {
+    'quality': quality,
+    'maxEdge': maxEdge,
+    'stripLocation': stripLocation,
+  };
+}
 
 class EngineException implements Exception {
   EngineException(this.message);
@@ -153,33 +187,63 @@ Float32List sampleCurve(List<List<double>> points) => using((a) {
 
 /// Açık bir fotoğraf. İşler sırayla yürür, bu yüzden [close] süren işi bölmez.
 class Photo {
-  Photo._(this._handle, this.path, this.info);
+  Photo._(this._handle, this.path, this.info, this._worker);
+  final Worker _worker;
   final int _handle;
   final String path;
   final PhotoInfo info;
 
-  static Future<Photo> open(String path) async {
-    final (handle, json) = await _Worker.run(() => _openJob(path));
-    return Photo._(handle, path, PhotoInfo(jsonDecode(json)));
+  static Future<Photo> open(String path, {Worker? worker}) async {
+    final w = worker ?? Worker.main;
+    final (handle, json) = await w.run(() => _openJob(path));
+    return Photo._(handle, path, PhotoInfo(jsonDecode(json)), w);
   }
 
   Future<Frame> render(Settings settings, ViewSpec view) async {
     final h = _handle, len = view.width * view.height * 4;
     final json = jsonEncode(settings), v = jsonEncode(view);
-    final (data, hist) = await _Worker.run(() => _renderJob(h, json, v, len));
+    final (data, hist) = await _worker.run(() => _renderJob(h, json, v, len));
     return (pixels: data.materialize().asUint8List(), histogram: hist);
   }
 
-  Future<void> exportJpeg(Settings settings, String path, {int quality = 92}) {
+  Future<void> exportJpeg(
+    Settings settings,
+    String path, {
+    ExportOptions options = const ExportOptions(),
+  }) {
+    final h = _handle, json = jsonEncode(settings), o = jsonEncode(options);
+    return _worker.run(() => _exportJob(h, json, path, o));
+  }
+
+  /// Düzenlenmiş hâlin küçük resmini JPEG olarak yazar.
+  Future<void> saveThumbnail(Settings settings, String path) {
     final h = _handle, json = jsonEncode(settings);
-    return _Worker.run(() => _exportJob(h, json, path, quality));
+    return _worker.run(() => _saveThumbJob(h, json, path));
   }
 
   Future<void> close() {
     final h = _handle;
-    return _Worker.run(() => _close(Pointer.fromAddress(h)));
+    return _worker.run(() => _close(Pointer.fromAddress(h)));
   }
 }
+
+/// Dosyayı düzenlemeye açmadan küçük resmini yazar.
+void writeThumbnail(String path, String to) => using((a) {
+  final ok = _thumbnail(
+    path.toNativeUtf8(allocator: a),
+    to.toNativeUtf8(allocator: a),
+  );
+  if (!ok) _fail();
+});
+
+void _saveThumbJob(int h, String json, String path) => using((a) {
+  final ok = _saveThumbnail(
+    Pointer.fromAddress(h),
+    json.toNativeUtf8(allocator: a),
+    path.toNativeUtf8(allocator: a),
+  );
+  if (!ok) _fail();
+});
 
 Never _fail() => throw EngineException(_lastError().toDartString());
 
@@ -215,21 +279,23 @@ Never _fail() => throw EngineException(_lastError().toDartString());
   );
 });
 
-void _exportJob(int h, String json, String path, int quality) => using((a) {
+void _exportJob(int h, String json, String path, String options) => using((a) {
   final ok = _exportJpeg(
     Pointer.fromAddress(h),
     json.toNativeUtf8(allocator: a),
     path.toNativeUtf8(allocator: a),
-    quality,
+    options.toNativeUtf8(allocator: a),
   );
   if (!ok) _fail();
 });
 
-/// Tek ve kalıcı arka plan isolate'i.
-abstract final class _Worker {
-  static Future<SendPort>? _port;
+/// Kalıcı arka plan isolate'i; işleri sırayla yapar.
+class Worker {
+  /// Ekrandaki fotoğrafın işleri; başka hiçbir şey bunu bekletmez.
+  static final main = Worker();
+  Future<SendPort>? _port;
 
-  static Future<T> run<T>(T Function() job) async {
+  Future<T> run<T>(T Function() job) async {
     final port = await (_port ??= _start());
     final reply = ReceivePort();
     port.send((job, reply.sendPort));
@@ -237,6 +303,12 @@ abstract final class _Worker {
         await reply.first as (Object?, String?);
     if (error != null) throw EngineException(error);
     return value as T;
+  }
+
+  /// Sıradaki işler bitince isolate'i kapatır.
+  void stop() {
+    unawaited(_port?.then((p) => p.send(null)));
+    _port = null;
   }
 
   static Future<SendPort> _start() async {
@@ -249,6 +321,7 @@ abstract final class _Worker {
     final jobs = ReceivePort();
     ready.send(jobs.sendPort);
     jobs.listen((m) {
+      if (m == null) return jobs.close();
       final (Function job, SendPort reply) = m as (Function, SendPort);
       try {
         reply.send((job(), null));

@@ -51,7 +51,18 @@ struct NgRaw {
     date: [c_char; 20],
     owner: *mut c_void,
 }
+#[repr(C)]
+struct NgThumb {
+    width: i32,
+    height: i32,
+    flip: i32,
+    data: *const u8,
+    len: usize,
+    owner: *mut c_void,
+}
 unsafe extern "C" {
+    fn ng_raw_thumb(buf: *const u8, len: usize, out: *mut NgThumb) -> c_int;
+    fn ng_raw_thumb_free(t: *mut NgThumb);
     fn ng_raw_decode(buf: *const u8, len: usize, out: *mut NgRaw) -> c_int;
     fn ng_raw_free(r: *mut NgRaw);
     fn ng_raw_error(e: c_int) -> *const c_char;
@@ -77,6 +88,53 @@ pub fn open(path: &Path) -> Result<Source, String> {
     } else {
         raw(&bytes)
     }
+}
+
+/// Küçük resim için hızlı yol; yoksa veya yeterince büyük değilse None.
+pub fn preview(path: &Path) -> Option<image::DynamicImage> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let bytes = std::fs::read(path).ok()?;
+    if is_heif(&bytes) {
+        return None;
+    }
+    if is_standard(&bytes, &ext) {
+        let dec = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+        let mut dec = dec.into_decoder().ok()?;
+        let turn = dec.orientation().ok()?;
+        // Geniş gamutlu dosyalarda renkler doğru çıksın diye tam yoldan git.
+        if dec.icc_profile().ok()?.is_some_and(|p| !is_srgb(&p)) {
+            return None;
+        }
+        let mut img = image::DynamicImage::from_decoder(dec).ok()?.thumbnail(1024, 1024);
+        img.apply_orientation(turn);
+        return Some(img);
+    }
+    let mut t: NgThumb = unsafe { std::mem::zeroed() };
+    if unsafe { ng_raw_thumb(bytes.as_ptr(), bytes.len(), &mut t) } != 0 {
+        return None;
+    }
+    let data = unsafe { std::slice::from_raw_parts(t.data, t.len) }.to_vec();
+    unsafe { ng_raw_thumb_free(&mut t) };
+    let img = if t.width > 0 {
+        image::RgbImage::from_raw(t.width as u32, t.height as u32, data)?.into()
+    } else {
+        image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg).ok()?
+    };
+    if img.width().max(img.height()) < 300 {
+        return None;
+    }
+    let img = img.thumbnail(1024, 1024);
+    Some(match t.flip {
+        3 => img.rotate180(),
+        5 => img.rotate270(),
+        6 => img.rotate90(),
+        _ => img,
+    })
+}
+
+/// Profilin açıklamasında sRGB geçiyor mu (ASCII veya UTF-16)?
+fn is_srgb(icc: &[u8]) -> bool {
+    icc.windows(4).any(|w| w == b"sRGB") || icc.windows(8).any(|w| w == b"\0s\0R\0G\0B")
 }
 
 /// HEIC/AVIF. CR3 de aynı kapsayıcıyı kullanır ama markası "crx "dır.

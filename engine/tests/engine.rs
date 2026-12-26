@@ -1,4 +1,4 @@
-use negatif_engine::{Photo, Settings, View};
+use negatif_engine::{Export, Photo, Settings, View};
 use std::path::PathBuf;
 
 fn tmp(name: &str) -> PathBuf {
@@ -130,7 +130,7 @@ fn preview_histogram_and_errors() {
     assert_eq!(h[..256].iter().sum::<u32>(), 512 * 256);
     assert_eq!((h[10], h[256 + 20], h[512 + 30]), (512 * 256, 512 * 256, 512 * 256));
     assert!(p.render(&s, &v, &mut buf[4..]).is_err());
-    assert!(p.export_jpeg(&Settings::default(), &path, 90).is_err(), "orijinal korunmalı");
+    assert!(p.export_jpeg(&Settings::default(), &path, &Export { quality: 90, ..Default::default() }).is_err(), "orijinal korunmalı");
     let bad = tmp("bad.nef");
     std::fs::write(&bad, b"not a raw file").unwrap();
     assert!(Photo::open(&bad).is_err());
@@ -365,7 +365,7 @@ fn exif_survives_export() {
     enc.set_exif_metadata(e).unwrap();
     enc.encode_image(&image::RgbImage::new(40, 20)).unwrap();
     let out = tmp("exif-out.jpg");
-    Photo::open(&src).unwrap().export_jpeg(&Settings::default(), &out, 90).unwrap();
+    Photo::open(&src).unwrap().export_jpeg(&Settings::default(), &out, &Export { quality: 90, ..Default::default() }).unwrap();
     let file = std::io::BufReader::new(std::fs::File::open(&out).unwrap());
     let mut d = image::codecs::jpeg::JpegDecoder::new(file).unwrap();
     assert_eq!(d.dimensions(), (20, 40));
@@ -373,6 +373,82 @@ fn exif_survives_export() {
     assert!(exif.windows(3).any(|w| w == b"D90"));
     // Pikseller zaten döndü; yön bir daha uygulanmamalı.
     assert_eq!(d.orientation().unwrap(), image::metadata::Orientation::NoTransforms);
+}
+
+#[test]
+fn export_resizes_and_strips_location() {
+    use image::{ImageDecoder, ImageEncoder};
+    for le in [true, false] {
+        let n2 = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let n4 = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        // Model (iç), GPS (adres 50), yazılım (iç); GPS'te 24 baytlık enlem.
+        let mut e = if le { b"II*\0".to_vec() } else { b"MM\0*".to_vec() };
+        e.extend(n4(8));
+        e.extend(n2(3));
+        let mut entry = |tag: u16, kind: u16, count: u32, v: [u8; 4]| {
+            e.extend(n2(tag));
+            e.extend(n2(kind));
+            e.extend(n4(count));
+            e.extend(v);
+        };
+        entry(0x0110, 2, 4, *b"D90\0");
+        entry(0x8825, 4, 1, n4(50));
+        entry(0x9999, 2, 4, *b"SON\0");
+        e.extend(n4(0));
+        assert_eq!(e.len(), 50);
+        e.extend(n2(1));
+        e.extend(n2(2));
+        e.extend(n2(5));
+        e.extend(n4(3));
+        e.extend(n4(68));
+        e.extend(n4(0));
+        e.extend(b"KONUMKONUMKONUMKONUMKONU");
+        let src = tmp(&format!("gps{le}.jpg"));
+        let mut enc = image::codecs::jpeg::JpegEncoder::new(std::fs::File::create(&src).unwrap());
+        enc.set_exif_metadata(e).unwrap();
+        enc.encode_image(&image::RgbImage::new(400, 200)).unwrap();
+        for strip in [false, true] {
+            let out = tmp("gps-out.jpg");
+            let opts = Export { max_edge: 100, strip_location: strip, ..Default::default() };
+            Photo::open(&src).unwrap().export_jpeg(&Settings::default(), &out, &opts).unwrap();
+            let bytes = std::fs::read(&out).unwrap();
+            assert_eq!(bytes.windows(5).any(|w| w == b"KONUM"), !strip);
+            let mut d = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).unwrap();
+            assert_eq!(d.dimensions(), (100, 50));
+            let x = d.exif_metadata().unwrap().unwrap();
+            assert!(x.windows(3).any(|w| w == b"D90") && x.windows(3).any(|w| w == b"SON"));
+        }
+    }
+}
+
+#[test]
+fn thumbnails_for_files_and_edits() {
+    let src = png("th.png", 1200, 600, |x, _| if x < 600 { [200, 0, 0] } else { [0, 0, 200] });
+    let out = tmp("th.jpg");
+    negatif_engine::thumb::from_file(&src, &out).unwrap();
+    let t = image::open(&out).unwrap().into_rgb8();
+    assert_eq!(t.dimensions(), (480, 240));
+    assert!(t.get_pixel(20, 20).0[0] > 180 && t.get_pixel(460, 20).0[2] > 180);
+    let p = Photo::open(&src).unwrap();
+    p.save_thumbnail(&set(|s| s.rotate = 1), &out).unwrap();
+    let t = image::open(&out).unwrap().into_rgb8();
+    assert_eq!(t.dimensions(), (240, 480));
+    assert!(t.get_pixel(20, 20).0[0] > 180 && t.get_pixel(20, 460).0[2] > 180);
+    negatif_engine::thumb::from_file(&PathBuf::from("tests/data/quad.heic"), &out).unwrap();
+    assert_eq!(image::open(&out).unwrap().into_rgb8().dimensions(), (128, 96));
+}
+
+/// NEGATIF_RAWS=<klasör>: RAW'ların gömülü önizlemeleri.
+#[test]
+#[ignore]
+fn raw_thumbs() {
+    let v = |k: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| panic!("{k}")));
+    for f in std::fs::read_dir(v("NEGATIF_RAWS")).unwrap().flatten() {
+        let t = std::time::Instant::now();
+        let out = v("NEGATIF_OUT").join(f.file_name()).with_added_extension("jpg");
+        let r = negatif_engine::thumb::from_file(&f.path(), &out);
+        println!("{:?} {:?} {r:?}", f.file_name(), t.elapsed());
+    }
 }
 
 /// Gerçek RAW'larla deneme: NEGATIF_RAWS=<klasör> cargo test --release -- --ignored --nocapture
@@ -403,7 +479,7 @@ fn real_raws() {
         let frame = t.elapsed() / 10;
         let t = std::time::Instant::now();
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        p.export_jpeg(&Settings::default(), &out.join(format!("{name}.jpg")), 92).unwrap();
+        p.export_jpeg(&Settings::default(), &out.join(format!("{name}.jpg")), &Export { quality: 92, ..Default::default() }).unwrap();
         println!("{name}: açma {opened:?}, kare {frame:?}, dışa aktarma {:?}\n  {}", t.elapsed(),
             serde_json::to_string(&p.info()).unwrap());
     }
@@ -417,5 +493,5 @@ fn develop_one() {
     let v = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
     let s: Settings = serde_json::from_str(&v("NEGATIF_SET")).unwrap();
     let p = Photo::open(&PathBuf::from(v("NEGATIF_RAWS"))).unwrap();
-    p.export_jpeg(&s, &PathBuf::from(v("NEGATIF_OUT")), 95).unwrap();
+    p.export_jpeg(&s, &PathBuf::from(v("NEGATIF_OUT")), &Export { quality: 95, ..Default::default() }).unwrap();
 }

@@ -6,7 +6,7 @@ const LIMIT: usize = 65_000;
 
 /// Özgün EXIF'i yeni dosyaya uygun hale getirir: yön düzeltilmiş olduğundan 1
 /// yapılır, artık geçersiz olan küçük resim çıkarılır.
-pub fn adapt(mut e: Vec<u8>) -> Option<Vec<u8>> {
+pub fn adapt(mut e: Vec<u8>, strip_location: bool) -> Option<Vec<u8>> {
     let le = match e.get(..4)? {
         b"II*\0" => true,
         b"MM\0*" => false,
@@ -26,9 +26,56 @@ pub fn adapt(mut e: Vec<u8>) -> Option<Vec<u8>> {
             e.get_mut(o + 8..o + 10)?.copy_from_slice(&one);
         }
     }
+    if strip_location {
+        strip_gps(&mut e, le, ifd, count)?;
+    }
+    let count = u16_at(&e, ifd)? as usize;
     let next = ifd + 2 + count * 12;
     e.get_mut(next..next + 4)?.fill(0);
     (e.len() <= LIMIT).then_some(e)
+}
+
+/// Konum bölümünü (IFD 0x8825) verileriyle birlikte sıfırlar. Bir şey
+/// anlaşılmazsa None: konum sızdırmaktansa EXIF hiç yazılmaz.
+fn strip_gps(e: &mut [u8], le: bool, ifd: usize, count: usize) -> Option<()> {
+    let num = |e: &[u8], o: usize, n: usize| -> Option<usize> {
+        let b = e.get(o..o.checked_add(n)?)?;
+        let add = |a: usize, v: &u8| a << 8 | *v as usize;
+        Some(if le { b.iter().rev().fold(0, add) } else { b.iter().fold(0, add) })
+    };
+    for i in 0..count {
+        let o = ifd + 2 + i * 12;
+        if num(e, o, 2)? != 0x8825 {
+            continue;
+        }
+        let gps = num(e, o + 8, 4)?;
+        let n = num(e, gps, 2)?;
+        for j in 0..n {
+            let g = gps + 2 + j * 12;
+            let size = match num(e, g + 2, 2)? {
+                1 | 2 | 6 | 7 => 1,
+                3 | 8 => 2,
+                4 | 9 | 11 => 4,
+                5 | 10 | 12 => 8,
+                _ => return None,
+            };
+            let len = num(e, g + 4, 4)?.checked_mul(size)?;
+            if len > 4 {
+                let at = num(e, g + 8, 4)?;
+                e.get_mut(at..at.checked_add(len)?)?.fill(0);
+            }
+            e.get_mut(g..g + 12)?.fill(0);
+        }
+        e.get_mut(gps..gps + 2)?.fill(0);
+        // Girişi listeden çıkar: sonrakiler (ve sonraki IFD adresi) bir öne kayar.
+        let end = ifd + 2 + count * 12 + 4;
+        e.get(end - 1)?;
+        e.copy_within(o + 12..end, o);
+        let less = (count - 1) as u16;
+        e.get_mut(ifd..ifd + 2)?.copy_from_slice(&if le { less.to_le_bytes() } else { less.to_be_bytes() });
+        return Some(());
+    }
+    Some(())
 }
 
 enum Value<'a> {

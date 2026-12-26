@@ -11,6 +11,7 @@ Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
   - `src/detail.wgsl`: komşuluk işlemleri (gürültü azaltma, doku, keskinlik); sonucu önbellekte kalır
   - `src/noise.rs`, `src/guide.rs`: gürültü ölçümü ve yerel ışık haritası (gölge/ışık, berraklık, pus)
   - `src/exif.rs`: çekim bilgilerinin JPEG'e taşınması
+  - `src/thumb.rs`: galeri için küçük resimler
   - `src/color.rs`: Kelvin/ton modeli
   - `src/geometry.rs`, `src/curve.rs`: kırpma/döndürme ve ton eğrisi
   - `src/ffi.rs`: uygulamanın çağırdığı C arayüzü
@@ -19,7 +20,7 @@ Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
 Veri kamera renk uzayında 16 bit doğrusal tutulur, GPU'da kayan noktayla işlenir ve ancak
 en sonda 8 bit sRGB'ye çevrilir. Ekranda yalnızca görünen bölge, uygun boyda işlenir;
 dışa aktarma tam çözünürlükte ve parça parça yapılır. Ayarlar uygulamanın veri klasöründe,
-fotoğrafın içeriğine göre saklanır (`app/lib/store.dart`). Orijinal dosyaya hiç yazılmaz.
+fotoğrafın içeriğine göre saklanır (`app/lib/store.dart`). Galeri, yıldızlar ve toplu işler `app/lib/library.dart`tadır. Orijinal dosyaya hiç yazılmaz.
 
 ## Çalıştırma
 

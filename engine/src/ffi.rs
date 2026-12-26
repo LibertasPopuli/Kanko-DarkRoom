@@ -1,5 +1,5 @@
 //! Flutter'ın çağırdığı C arayüzü. Hata olursa ayrıntı `ng_last_error`'da.
-use crate::{Photo, Settings, View, curve, geometry};
+use crate::{Photo, Settings, View, curve, geometry, thumb};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -102,11 +102,32 @@ pub unsafe extern "C" fn ng_export_jpeg(
     photo: *const Photo,
     json: *const c_char,
     path: *const c_char,
-    quality: u8,
+    options: *const c_char,
 ) -> bool {
     guard(|| {
         let s = unsafe { settings(json)? };
-        unsafe { &*photo }.export_jpeg(&s, Path::new(unsafe { text(path)? }), quality)
+        let opts = serde_json::from_str(unsafe { text(options)? }).map_err(|e| e.to_string())?;
+        unsafe { &*photo }.export_jpeg(&s, Path::new(unsafe { text(path)? }), &opts)
+    })
+    .is_some()
+}
+
+/// Dosyanın küçük resmini `out` yoluna JPEG olarak yazar.
+/// # Safety
+/// Dizgiler geçerli olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_thumbnail(path: *const c_char, out: *const c_char) -> bool {
+    guard(|| thumb::from_file(Path::new(unsafe { text(path)? }), Path::new(unsafe { text(out)? }))).is_some()
+}
+
+/// Açık fotoğrafın düzenlenmiş küçük resmini yazar.
+/// # Safety
+/// `photo` açık, dizgiler geçerli olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_save_thumbnail(photo: *const Photo, json: *const c_char, out: *const c_char) -> bool {
+    guard(|| {
+        let s = unsafe { settings(json)? };
+        unsafe { &*photo }.save_thumbnail(&s, Path::new(unsafe { text(out)? }))
     })
     .is_some()
 }

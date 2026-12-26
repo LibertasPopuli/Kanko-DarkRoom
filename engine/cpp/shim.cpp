@@ -79,5 +79,51 @@ int ng_raw_decode(const uint8_t *buf, size_t len, NgRaw *out) {
   }
 }
 
+struct NgThumb {
+  int32_t width, height; // bitmap; JPEG'de 0
+  int32_t flip;          // 0, 3 (180), 5 (sola 90), 6 (sağa 90)
+  const uint8_t *data;
+  size_t len;
+  void *owner;
+};
+
+void ng_raw_thumb_free(NgThumb *t) {
+  if (t->owner) LibRaw::dcraw_clear_mem((libraw_processed_image_t *)t->owner);
+  t->owner = nullptr;
+}
+
+// Kameranın RAW içine koyduğu önizleme.
+int ng_raw_thumb(const uint8_t *buf, size_t len, NgThumb *out) {
+  try {
+    memset(out, 0, sizeof *out);
+    LibRaw *lr = new (std::nothrow) LibRaw();
+    if (!lr) return LIBRAW_UNSUFFICIENT_MEMORY;
+    struct Guard { LibRaw *p; ~Guard() { delete p; } } guard{lr};
+    int e;
+    if ((e = lr->open_buffer((void *)buf, len))) return e;
+    if ((e = lr->unpack_thumb())) return e;
+    libraw_processed_image_t *img = lr->dcraw_make_mem_thumb(&e);
+    if (!img) return e ? e : LIBRAW_UNSPECIFIED_ERROR;
+    if (img->type == LIBRAW_IMAGE_BITMAP) {
+      if (img->bits != 8 || img->colors != 3) {
+        LibRaw::dcraw_clear_mem(img);
+        return LIBRAW_UNSUPPORTED_THUMBNAIL;
+      }
+      out->width = img->width;
+      out->height = img->height;
+    } else if (img->type != LIBRAW_IMAGE_JPEG) {
+      LibRaw::dcraw_clear_mem(img);
+      return LIBRAW_UNSUPPORTED_THUMBNAIL;
+    }
+    out->flip = lr->imgdata.sizes.flip;
+    out->data = img->data;
+    out->len = img->data_size;
+    out->owner = img;
+    return 0;
+  } catch (...) {
+    return LIBRAW_UNSPECIFIED_ERROR;
+  }
+}
+
 const char *ng_raw_error(int e) { return LibRaw::strerror(e); }
 }

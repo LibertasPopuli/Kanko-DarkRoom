@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -111,8 +112,14 @@ class RenderedFrame {
 
 /// Açık fotoğraf, ayarları ve önizlemesi.
 class Editor extends ChangeNotifier {
-  Editor({EditStore? store}) : _store = store ?? EditStore();
+  Editor({EditStore? store, this.onLeave}) : _store = store ?? EditStore() {
+    _sub = _store.changes.listen(_onStored);
+  }
   final EditStore _store;
+  late final StreamSubscription<EditChange> _sub;
+
+  /// Ayarları değişmiş fotoğraftan ayrılırken (küçük resmi yenilemek için).
+  final Future<void> Function(Photo, String key, Settings)? onLeave;
 
   Photo? photo;
   Settings settings = {};
@@ -192,12 +199,13 @@ class Editor extends ChangeNotifier {
   }
 
   /// Görünümü uygular; kırpma, beyaz dengesi ve pozlama fotoğrafta kalır.
+  static Settings withPreset(Settings old, Settings preset) => {
+    for (final e in old.entries)
+      if (!_look.contains(e.key)) e.key: e.value,
+    ...preset,
+  };
   void applyPreset(Settings preset) {
-    _apply({
-      for (final e in settings.entries)
-        if (!_look.contains(e.key)) e.key: e.value,
-      ...preset,
-    });
+    _apply(withPreset(settings, preset));
     endGesture();
   }
 
@@ -216,14 +224,16 @@ class Editor extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Kopyalananları uygular; kırpma [old]'daki gibi kalır.
+  Settings withCopied(Settings old) => {
+    for (final e in old.entries)
+      if (_geometry.contains(e.key)) e.key: e.value,
+    ...?_copied,
+  };
+
   void pasteSettings() {
-    final c = _copied;
-    if (c == null || !ready) return;
-    _apply({
-      for (final e in settings.entries)
-        if (_geometry.contains(e.key)) e.key: e.value,
-      ...c,
-    });
+    if (!canPaste || !ready) return;
+    _apply(withCopied(settings));
     endGesture();
   }
 
@@ -424,22 +434,60 @@ class Editor extends ChangeNotifier {
     if (_saveTimer != null && key != null && p != null) {
       _saveTimer!.cancel();
       _saveTimer = null;
-      final s = settings;
-      _saving = _saving.then((_) => _store.save(key, p.path, s)).catchError((
-        Object e,
-      ) {
-        error = 'Ayarlar kaydedilemedi: $e';
-        if (!_disposed) notifyListeners();
-      });
+      _stale = true;
+      _saving = _store
+          .update(key, p.path, settings: settings, source: this)
+          .catchError((Object e) {
+            error = 'Ayarlar kaydedilemedi: $e';
+            if (!_disposed) notifyListeners();
+          });
     }
     return _saving;
   }
 
-  Future<void> open(String path) => _task('Fotoğraf açılıyor…', () async {
-    final next = await Photo.open(path);
+  /// Küçük resim eski ayarları gösteriyor.
+  bool _stale = false;
+
+  /// Kaydeder ve küçük resmi yeniler.
+  Future<void> leave() async {
     await flush();
-    final key = await EditStore.fingerprint(path);
-    final saved = await _store.load(key);
+    final key = _key, p = photo;
+    if (!_stale || key == null || p == null) return;
+    _stale = false;
+    try {
+      await onLeave?.call(p, key, settings);
+    } catch (e) {
+      debugPrint('Küçük resim yenilenemedi: $e');
+    }
+  }
+
+  /// Açık fotoğrafın ayarları galeriden (toplu işlemle) değişti.
+  void _onStored(EditChange c) {
+    final next = c.settings;
+    if (next == null || c.source == this || c.key != _key) return;
+    if (jsonEncode(next) == jsonEncode(settings)) return;
+    _undo.add(settings);
+    _redo.clear();
+    settings = next;
+    endGesture();
+    _refresh();
+  }
+
+  /// Açılmakta olan dosya.
+  String? opening;
+
+  Future<void> open(String path) async {
+    if (busy != null) return;
+    opening = path;
+    await _task('Fotoğraf açılıyor…', () => _open(path));
+    opening = null;
+  }
+
+  Future<void> _open(String path) async {
+    await leave();
+    final next = await Photo.open(path);
+    final key = await Worker.main.run(() => EditStore.fingerprint(path));
+    final saved = (await _store.load(key)).settings;
     final old = photo;
     photo = next;
     _key = key;
@@ -455,11 +503,14 @@ class Editor extends ChangeNotifier {
     frame = null;
     histogram = null;
     unawaited(old?.close());
-  });
+  }
 
-  Future<bool> export(String path) => _task(
-    'Tam çözünürlükte kaydediliyor…',
-    () => photo!.exportJpeg(settings, path),
+  Future<bool> export(
+    String path, [
+    ExportOptions options = const ExportOptions(),
+  ]) => _task(
+    'Kaydediliyor…',
+    () => photo!.exportJpeg(settings, path, options: options),
   );
 
   void clearError() => error = null;
@@ -554,6 +605,7 @@ class Editor extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     unawaited(flush());
+    unawaited(_sub.cancel());
     frame?.image.dispose();
     unawaited(photo?.close());
     super.dispose();
