@@ -213,7 +213,6 @@ class SettingsPage extends StatelessWidget {
   }
 
   Widget _about(BuildContext context) => _group(tr('Hakkında'), [
-    const ListTile(title: Text('ibo naber')),
     FutureBuilder(
       future: _version,
       builder: (_, v) => _line(tr('Sürüm'), v.data ?? ''),
