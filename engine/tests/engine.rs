@@ -219,6 +219,162 @@ fn hsl_targets_one_colour_and_spares_greys() {
     assert!(!near(hue[0], base[0]) && near(hue[3], base[3]), "{hue:?}");
 }
 
+fn hash(x: u32, y: u32) -> f64 {
+    let mut h = x.wrapping_mul(0x9E3779B1) ^ y.wrapping_mul(0x85EBCA77);
+    h = (h ^ (h >> 15)).wrapping_mul(0x2C1B3C6D);
+    h = (h ^ (h >> 12)).wrapping_mul(0x297A2D39);
+    (h ^ (h >> 15)) as f64 / u32::MAX as f64 - 0.5
+}
+/// Bölgedeki yeşil kanalın ortalaması ve standart sapması.
+fn stats(img: &image::RgbImage, r: [u32; 4]) -> (f64, f64) {
+    let v: Vec<f64> = (r[1]..r[3]).flat_map(|y| (r[0]..r[2]).map(move |x| (x, y))).map(|(x, y)| img.get_pixel(x, y).0[1] as f64).collect();
+    let m = v.iter().sum::<f64>() / v.len() as f64;
+    (m, (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt())
+}
+
+#[test]
+fn noise_reduction_smooths_flats_and_keeps_edges() {
+    let p = Photo::open(&png("noise.png", 400, 400, |x, y| {
+        let base = if x < 200 { 80.0 } else { 160.0 };
+        [0, 1, 2].map(|c| (base + 24.0 * hash(x + c * 1000, y)) as u8)
+    }))
+    .unwrap();
+    let before = p.develop_full(&Settings::default()).unwrap();
+    let after = p
+        .develop_full(&set(|s| {
+            s.noise_luma = 60.0;
+            s.noise_color = Some(60.0);
+        }))
+        .unwrap();
+    let flat = [20, 20, 180, 380];
+    assert!(stats(&after, flat).1 < 0.4 * stats(&before, flat).1);
+    assert!((stats(&after, flat).0 - stats(&before, flat).0).abs() < 2.0);
+    let side = |x| stats(&after, [x, 20, x + 1, 380]).0;
+    assert!(side(201) - side(198) > 65.0, "{} {}", side(198), side(201));
+    // Renk gürültüsü de azalmalı.
+    let colour = |i: &image::RgbImage| i.pixels().map(|p| p.0[0].abs_diff(p.0[2]) as f64).sum::<f64>();
+    assert!(colour(&after) < 0.4 * colour(&before));
+}
+
+#[test]
+fn local_tools_change_what_they_should() {
+    // Yumuşak kenar, orta boy desen ve düz alan.
+    let p = Photo::open(&png("local.png", 600, 400, |x, y| {
+        let edge = 90.0 + 70.0 / (1.0 + (-(x as f64 - 100.0) / 0.7).exp());
+        let wave = if x > 300 { 12.0 * (x as f64 / 2.0).sin() * (y as f64 / 2.0).sin() } else { 0.0 };
+        [(edge + wave) as u8; 3]
+    }))
+    .unwrap();
+    let run = |f: fn(&mut Settings)| p.develop_full(&set(f)).unwrap();
+    let base = run(|_| {});
+    let slope = |i: &image::RgbImage| i.get_pixel(102, 50).0[1] as i32 - i.get_pixel(97, 50).0[1] as i32;
+    let pattern = |i: &image::RgbImage| stats(i, [340, 40, 560, 360]).1;
+    let flat = |i: &image::RgbImage| stats(i, [20, 20, 70, 380]);
+    let sharp = run(|s| s.sharpen = Some(80.0));
+    assert!(slope(&sharp) > slope(&base) + 5, "{} {}", slope(&sharp), slope(&base));
+    assert!((flat(&sharp).0 - flat(&base).0).abs() < 0.6);
+    let (up, down) = (run(|s| s.texture = 80.0), run(|s| s.texture = -80.0));
+    assert!(pattern(&up) > pattern(&base) * 1.05 && pattern(&down) < pattern(&base) * 0.95, "{} {} {}", pattern(&down), pattern(&base), pattern(&up));
+    let (up, down) = (run(|s| s.clarity = 100.0), run(|s| s.clarity = -100.0));
+    assert!(pattern(&up) > pattern(&base) * 1.2 && pattern(&down) < pattern(&base) * 0.8);
+}
+
+#[test]
+fn shadows_lift_keeps_local_contrast() {
+    let p = Photo::open(&png("shadow.png", 600, 400, |x, y| {
+        let base = if x < 300 { 30.0 } else { 200.0 };
+        [(base * if (x / 4 + y / 4) % 2 == 0 { 1.15 } else { 0.85 }) as u8; 3]
+    }))
+    .unwrap();
+    let area = [60, 60, 240, 340];
+    let (a, b) = (stats(&p.develop_full(&Settings::default()).unwrap(), area), stats(&p.develop_full(&set(|s| s.shadows = 100.0)).unwrap(), area));
+    assert!(b.0 > a.0 * 1.4, "{a:?} {b:?}");
+    // sRGB'nin 0.055'lik kaymasını çıkarınca oran, ışıktaki orana karşılık gelir.
+    let rel = |s: (f64, f64)| s.1 / (s.0 + 14.0);
+    assert!(rel(b) > 0.85 * rel(a), "{a:?} {b:?}");
+}
+
+#[test]
+fn dehaze_restores_contrast() {
+    let haze = |v: f64, t: f64| (((v / 255.0).powf(2.2) * t + 0.6 * (1.0 - t)).powf(1.0 / 2.2) * 255.0) as u8;
+    let p = Photo::open(&png("haze.png", 600, 400, |x, y| {
+        let c = if (x / 20 + y / 20) % 2 == 0 { [190.0, 150.0, 90.0] } else { [20.0, 40.0, 30.0] };
+        let t = if y < 60 { 0.0 } else { 0.5 };
+        c.map(|v| haze(v, t))
+    }))
+    .unwrap();
+    let area = [40, 160, 560, 360];
+    let at = |k: f64| stats(&p.develop_full(&set(|s| s.dehaze = k)).unwrap(), area);
+    let (less, none, more) = (at(-60.0), at(0.0), at(60.0));
+    assert!(more.0 < none.0 - 10.0 && more.1 > none.1 * 1.2 && less.1 < none.1, "{less:?} {none:?} {more:?}");
+}
+
+#[test]
+fn vignette_grain_and_grading() {
+    let p = Photo::open(&png("fx.png", 600, 400, |x, _| [(x * 255 / 600) as u8; 3])).unwrap();
+    let grey = Photo::open(&png("fx2.png", 600, 400, |_, _| [128; 3])).unwrap();
+    let v = grey.develop_full(&set(|s| s.vignette = -80.0)).unwrap();
+    assert!(v.get_pixel(2, 2).0[1] < 90 && v.get_pixel(300, 200).0[1] >= 127);
+    // Kırpınca vinyet yeni kareye göre yeniden çizilir.
+    let c = grey.develop_full(&set(|s| { s.vignette = -80.0; s.crop = Some([0.0, 0.0, 0.5, 0.5]); })).unwrap();
+    assert!(c.get_pixel(150, 100).0[1] >= 127 && c.get_pixel(298, 198).0[1] < 90);
+    let g = stats(&grey.develop_full(&set(|s| s.grain = 60.0)).unwrap(), [0, 0, 600, 400]);
+    assert!(g.1 > 3.0 && g.1 < 20.0 && (g.0 - 128.0).abs() < 2.0, "{g:?}");
+    // Gölgeye mavi, ışığa turuncu.
+    let t = p.develop_full(&set(|s| { s.grade_hue = [220.0, 0.0, 35.0, 0.0]; s.grade_sat = [60.0, 0.0, 60.0, 0.0]; })).unwrap();
+    let (d, l) = (t.get_pixel(120, 9).0, t.get_pixel(520, 9).0);
+    assert!(d[2] > d[0] + 8 && l[0] > l[2] + 8, "{d:?} {l:?}");
+}
+
+#[test]
+fn heavy_settings_have_no_seams_and_match_zoom() {
+    let p = Photo::open(&png("seam.png", 2300, 200, |x, y| {
+        let v = 128.0 + 60.0 * (x as f64 / 40.0).sin() * (y as f64 / 25.0).cos() + 30.0 * hash(x, y);
+        [v as u8, (v * 0.8) as u8, (v * 0.6) as u8]
+    }))
+    .unwrap();
+    let s = set(|s| {
+        s.noise_luma = 50.0;
+        s.noise_color = Some(50.0);
+        s.texture = 60.0;
+        s.sharpen = Some(80.0);
+        s.clarity = 50.0;
+        s.shadows = 60.0;
+        s.dehaze = 30.0;
+        s.vignette = -40.0;
+        s.grain = 30.0;
+    });
+    // 2048'deki parça sınırını tek parça olarak çizilen görünümle karşılaştır.
+    let full = p.develop_full(&s).unwrap();
+    let v = View { x: 1950.0, y: 0.0, width: 200.0, height: 200.0, out_width: 200, out_height: 200, uncropped: false };
+    let zoom = render(&p, &s, &v);
+    for (x, y, px) in zoom.enumerate_pixels() {
+        let q = full.get_pixel(x + 1950, y).0;
+        assert!((0..3).all(|c| px.0[c].abs_diff(q[c]) <= 1), "({x},{y}) {:?} {q:?}", px.0);
+    }
+}
+
+#[test]
+fn exif_survives_export() {
+    use image::{ImageDecoder, ImageEncoder};
+    // Yön 6 (sağa yatık) ve model adı içeren küçük bir EXIF.
+    let mut e = b"MM\0*\0\0\0\x08\0\x02".to_vec();
+    e.extend(b"\x01\x10\0\x02\0\0\0\x04D90\0\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
+    let src = tmp("exif.jpg");
+    let mut enc = image::codecs::jpeg::JpegEncoder::new(std::fs::File::create(&src).unwrap());
+    enc.set_exif_metadata(e).unwrap();
+    enc.encode_image(&image::RgbImage::new(40, 20)).unwrap();
+    let out = tmp("exif-out.jpg");
+    Photo::open(&src).unwrap().export_jpeg(&Settings::default(), &out, 90).unwrap();
+    let file = std::io::BufReader::new(std::fs::File::open(&out).unwrap());
+    let mut d = image::codecs::jpeg::JpegDecoder::new(file).unwrap();
+    assert_eq!(d.dimensions(), (20, 40));
+    let exif = d.exif_metadata().unwrap().unwrap();
+    assert!(exif.windows(3).any(|w| w == b"D90"));
+    // Pikseller zaten döndü; yön bir daha uygulanmamalı.
+    assert_eq!(d.orientation().unwrap(), image::metadata::Orientation::NoTransforms);
+}
+
 /// Gerçek RAW'larla deneme: NEGATIF_RAWS=<klasör> cargo test --release -- --ignored --nocapture
 #[test]
 #[ignore]
@@ -251,4 +407,15 @@ fn real_raws() {
         println!("{name}: açma {opened:?}, kare {frame:?}, dışa aktarma {:?}\n  {}", t.elapsed(),
             serde_json::to_string(&p.info()).unwrap());
     }
+}
+
+/// Tek bir ayarı gerçek fotoğrafta görmek için:
+/// NEGATIF_RAWS=<dosya> NEGATIF_SET='{"dehaze":50}' NEGATIF_OUT=<jpg>
+#[test]
+#[ignore]
+fn develop_one() {
+    let v = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+    let s: Settings = serde_json::from_str(&v("NEGATIF_SET")).unwrap();
+    let p = Photo::open(&PathBuf::from(v("NEGATIF_RAWS"))).unwrap();
+    p.export_jpeg(&s, &PathBuf::from(v("NEGATIF_OUT")), 95).unwrap();
 }

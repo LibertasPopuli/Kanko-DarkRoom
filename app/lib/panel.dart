@@ -6,11 +6,13 @@ import 'package:material_ui/material_ui.dart';
 
 import 'editor.dart';
 import 'engine.dart';
+import 'presets.dart';
 
 /// Düzenleme araçları.
 class Panel extends StatelessWidget {
-  const Panel({super.key, required this.editor});
+  const Panel({super.key, required this.editor, required this.presets});
   final Editor editor;
+  final PresetStore presets;
 
   @override
   Widget build(BuildContext context) {
@@ -44,6 +46,11 @@ class Panel extends StatelessWidget {
             style: small.copyWith(color: Theme.of(context).colorScheme.error),
           ),
         Section(
+          title: 'Hazır görünümler',
+          editor: editor,
+          child: PresetList(editor: editor, presets: presets),
+        ),
+        Section(
           title: 'Beyaz dengesi',
           editor: editor,
           keys: [for (final c in whiteBalance) c.key],
@@ -54,6 +61,12 @@ class Panel extends StatelessWidget {
           editor: editor,
           keys: [for (final c in light) c.key],
           child: _sliders(light),
+        ),
+        Section(
+          title: 'Netlik',
+          editor: editor,
+          keys: [for (final c in presence) c.key],
+          child: _sliders(presence),
         ),
         Section(
           title: 'Ton eğrisi',
@@ -72,6 +85,24 @@ class Panel extends StatelessWidget {
           editor: editor,
           keys: const ['hue', 'sat', 'lum'],
           child: HslMixer(editor: editor),
+        ),
+        Section(
+          title: 'Renk tonlama',
+          editor: editor,
+          keys: gradeKeys,
+          child: GradeEditor(editor: editor),
+        ),
+        Section(
+          title: 'Keskinlik ve kumlanma',
+          editor: editor,
+          keys: [for (final c in detail) c.key],
+          child: _sliders(detail),
+        ),
+        Section(
+          title: 'Efektler',
+          editor: editor,
+          keys: [for (final c in effects) c.key],
+          child: _sliders(effects),
         ),
         const SizedBox(height: 16),
         Text(
@@ -98,7 +129,7 @@ class Section extends StatefulWidget {
     super.key,
     required this.title,
     required this.editor,
-    required this.keys,
+    this.keys = const [],
     required this.child,
   });
   final String title;
@@ -110,7 +141,16 @@ class Section extends StatefulWidget {
 }
 
 class _SectionState extends State<Section> {
-  bool _open = true;
+  /// Kapatılan bölümler başka fotoğrafta da kapalı kalsın. Uzun paneli
+  /// boğmamak için az kullanılanlar kapalı başlar.
+  static final _closed = {
+    'Hazır görünümler',
+    'Ton eğrisi',
+    'Renk karıştırıcı (HSL)',
+    'Renk tonlama',
+    'Efektler',
+  };
+  bool get _open => !_closed.contains(widget.title);
 
   @override
   Widget build(BuildContext context) => Column(
@@ -118,7 +158,10 @@ class _SectionState extends State<Section> {
     children: [
       const SizedBox(height: 8),
       InkWell(
-        onTap: () => setState(() => _open = !_open),
+        onTap: () => setState(
+          () =>
+              _open ? _closed.add(widget.title) : _closed.remove(widget.title),
+        ),
         child: SizedBox(
           height: 36,
           child: Row(
@@ -190,7 +233,7 @@ class ControlSlider extends StatelessWidget {
                 ),
               Expanded(child: Text(c.label)),
               Text(
-                '${v > 0 && !log ? '+' : ''}${v.toStringAsFixed(c.digits)}'
+                '${v > 0 && c.min < 0 ? '+' : ''}${v.toStringAsFixed(c.digits)}'
                 '${log
                     ? ' K'
                     : c.key == angle.key
@@ -222,29 +265,17 @@ class HslMixer extends StatefulWidget {
 }
 
 class _HslMixerState extends State<HslMixer> {
+  static const _keys = ['hue', 'sat', 'lum'];
   String _key = 'hue';
 
   @override
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      Padding(
-        padding: const EdgeInsets.only(bottom: 12, top: 4),
-        child: SegmentedButton<String>(
-          showSelectedIcon: false,
-          style: const ButtonStyle(
-            visualDensity: VisualDensity.compact,
-            padding: WidgetStatePropertyAll(EdgeInsets.zero),
-            textStyle: WidgetStatePropertyAll(TextStyle(fontSize: 13)),
-          ),
-          segments: const [
-            ButtonSegment(value: 'hue', label: Text('Ton')),
-            ButtonSegment(value: 'sat', label: Text('Doygunluk')),
-            ButtonSegment(value: 'lum', label: Text('Işık')),
-          ],
-          selected: {_key},
-          onSelectionChanged: (s) => setState(() => _key = s.first),
-        ),
+      _Tabs(
+        names: const ['Ton', 'Doygunluk', 'Işık'],
+        selected: _keys.indexOf(_key),
+        onChanged: (i) => setState(() => _key = _keys[i]),
       ),
       for (final (i, (name, color)) in hslColours.indexed)
         ControlSlider(
@@ -254,6 +285,293 @@ class _HslMixerState extends State<HslMixer> {
           swatch: color,
         ),
     ],
+  );
+}
+
+/// Dokunmayı panelin kaydırmasından önce kapar.
+class Eager extends StatelessWidget {
+  const Eager({super.key, required this.child});
+  final Widget child;
+  @override
+  Widget build(BuildContext context) => RawGestureDetector(
+    gestures: {
+      EagerGestureRecognizer:
+          GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+            EagerGestureRecognizer.new,
+            (_) {},
+          ),
+    },
+    child: child,
+  );
+}
+
+class PresetList extends StatelessWidget {
+  const PresetList({super.key, required this.editor, required this.presets});
+  final Editor editor;
+  final PresetStore presets;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: presets,
+    builder: (context, _) => Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      children: [
+        for (final e in builtInPresets)
+          ActionChip(
+            label: Text(e.name),
+            onPressed: () => editor.applyPreset(e.settings),
+          ),
+        for (final e in presets.items)
+          InputChip(
+            label: Text(e.name),
+            onPressed: () => editor.applyPreset(e.settings),
+            deleteButtonTooltipMessage: 'Sil',
+            onDeleted: () => _delete(context, e.name),
+          ),
+        ActionChip(
+          avatar: const Icon(Icons.add, size: 18),
+          label: const Text('Bu görünümü kaydet'),
+          onPressed: editor.edited ? () => _save(context) : null,
+        ),
+      ],
+    ),
+  );
+
+  Future<void> _delete(BuildContext context, String name) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('"$name" silinsin mi?'),
+        content: const Text('Bu görünümü uyguladığın fotoğraflar değişmez.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Vazgeç'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Sil'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await presets.remove(name);
+  }
+
+  Future<void> _save(BuildContext context) async {
+    final r = await showDialog<({String name, bool all})>(
+      context: context,
+      builder: (_) =>
+          _SavePreset(taken: {for (final e in presets.items) e.name}),
+    );
+    if (r != null) {
+      await presets.add(r.name, editor.presetSettings(all: r.all));
+    }
+  }
+}
+
+class _SavePreset extends StatefulWidget {
+  const _SavePreset({required this.taken});
+  final Set<String> taken;
+  @override
+  State<_SavePreset> createState() => _SavePresetState();
+}
+
+class _SavePresetState extends State<_SavePreset> {
+  final _name = TextEditingController();
+  bool _all = false;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  void _done() {
+    final name = _name.text.trim();
+    if (name.isNotEmpty) Navigator.pop(context, (name: name, all: _all));
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Görünümü kaydet'),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        TextField(
+          controller: _name,
+          autofocus: true,
+          decoration: InputDecoration(
+            labelText: 'Ad',
+            helperText: widget.taken.contains(_name.text.trim())
+                ? 'Bu adda bir görünüm var, yerine yazılacak.'
+                : null,
+          ),
+          onChanged: (_) => setState(() {}),
+          onSubmitted: (_) => _done(),
+        ),
+        CheckboxListTile(
+          contentPadding: EdgeInsets.zero,
+          value: _all,
+          onChanged: (v) => setState(() => _all = v!),
+          title: const Text('Beyaz dengesi, pozlama ve keskinliği de kaydet'),
+        ),
+      ],
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Vazgeç'),
+      ),
+      FilledButton(
+        onPressed: _name.text.trim().isEmpty ? null : _done,
+        child: const Text('Kaydet'),
+      ),
+    ],
+  );
+}
+
+/// Gölge, orta ton ve ışıklara renk veren tekerlek.
+class GradeEditor extends StatefulWidget {
+  const GradeEditor({super.key, required this.editor});
+  final Editor editor;
+  @override
+  State<GradeEditor> createState() => _GradeEditorState();
+}
+
+class _GradeEditorState extends State<GradeEditor> {
+  int _range = 0;
+
+  Control _c(String key, String label, double min, double max) =>
+      Control(key, label, min, max, index: _range, count: 4);
+
+  void _pick(Offset p, double side) {
+    final e = widget.editor;
+    if (e.busy != null || e.showOriginal) return;
+    final d = (p - Offset(side / 2, side / 2)) / (side / 2);
+    // Merkeze yakın bırakınca renk tamamen kapanır.
+    final sat = d.distance < 0.05 ? 0.0 : math.min(d.distance, 1.0) * 100;
+    e.setGrade(_range, (d.direction * 180 / math.pi) % 360, sat);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final e = widget.editor;
+    const side = 160.0;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _Tabs(
+          names: const ['Gölge', 'Orta', 'Işık', 'Genel'],
+          selected: _range,
+          onChanged: (i) => setState(() => _range = i),
+        ),
+        Center(
+          child: Eager(
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: (v) => _pick(v.localPosition, side),
+              onPointerMove: (v) => _pick(v.localPosition, side),
+              onPointerUp: (_) => e.endGesture(),
+              onPointerCancel: (_) => e.endGesture(),
+              child: CustomPaint(
+                size: const Size.square(side),
+                painter: _WheelPainter(
+                  e.valueOf(_c('gradeHue', '', 0, 360)),
+                  e.valueOf(_c('gradeSat', '', 0, 100)),
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        ControlSlider(
+          key: ValueKey('sat$_range'),
+          editor: e,
+          control: _c('gradeSat', 'Renk miktarı', 0, 100),
+        ),
+        ControlSlider(
+          key: ValueKey('lum$_range'),
+          editor: e,
+          control: _c('gradeLum', 'Parlaklık', -100, 100),
+        ),
+        for (final c in gradeMix) ControlSlider(editor: e, control: c),
+      ],
+    );
+  }
+}
+
+class _WheelPainter extends CustomPainter {
+  _WheelPainter(this.hue, this.sat);
+  final double hue, sat;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = size.center(Offset.zero), r = size.width / 2;
+    final area = Rect.fromCircle(center: c, radius: r);
+    canvas.drawCircle(
+      c,
+      r,
+      Paint()
+        ..shader = SweepGradient(
+          colors: [
+            for (var i = 0; i <= 12; i++)
+              HSVColor.fromAHSV(1, i * 30 % 360, 0.8, 0.85).toColor(),
+          ],
+        ).createShader(area),
+    );
+    canvas.drawCircle(
+      c,
+      r,
+      Paint()
+        ..shader = const RadialGradient(
+          colors: [Color(0xFF808080), Color(0x00808080)],
+        ).createShader(area),
+    );
+    final p = c + Offset.fromDirection(hue * math.pi / 180, r * sat / 100);
+    canvas.drawCircle(p, 7, Paint()..color = Colors.black54);
+    canvas.drawCircle(
+      p,
+      6,
+      Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_WheelPainter old) => old.hue != hue || old.sat != sat;
+}
+
+class _Tabs extends StatelessWidget {
+  const _Tabs({
+    required this.names,
+    required this.selected,
+    required this.onChanged,
+  });
+  final List<String> names;
+  final int selected;
+  final ValueChanged<int> onChanged;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 12, top: 4),
+    child: SegmentedButton<int>(
+      showSelectedIcon: false,
+      style: const ButtonStyle(
+        visualDensity: VisualDensity.compact,
+        padding: WidgetStatePropertyAll(EdgeInsets.zero),
+        textStyle: WidgetStatePropertyAll(TextStyle(fontSize: 13)),
+      ),
+      segments: [
+        for (final (i, n) in names.indexed)
+          ButtonSegment(value: i, label: Text(n)),
+      ],
+      selected: {selected},
+      onSelectionChanged: (s) => onChanged(s.first),
+    ),
   );
 }
 
@@ -373,13 +691,7 @@ class _CurveEditorState extends State<CurveEditor> {
               builder: (context, box) {
                 final side = box.maxWidth;
                 // Dokunmayı panelin kaydırmasından önce kap.
-                return RawGestureDetector(
-                  gestures: {
-                    EagerGestureRecognizer:
-                        GestureRecognizerFactoryWithHandlers<
-                          EagerGestureRecognizer
-                        >(EagerGestureRecognizer.new, (_) {}),
-                  },
+                return Eager(
                   child: Listener(
                     behavior: HitTestBehavior.opaque,
                     onPointerDown: (e) => _down(e, side),

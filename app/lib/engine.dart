@@ -80,7 +80,9 @@ class PhotoInfo {
       focal = (j['focal'] as num).toDouble(),
       temp = (j['temp'] as num).toDouble(),
       tint = (j['tint'] as num).toDouble(),
-      gpu = j['gpu'];
+      gpu = j['gpu'],
+      sharpen = (j['sharpen'] as num).toDouble(),
+      noiseColor = (j['noiseColor'] as num).toDouble();
 
   final int width, height;
   final bool isRaw;
@@ -89,6 +91,9 @@ class PhotoInfo {
   final bool damaged;
   final String camera, gpu;
   final double iso, shutter, aperture, focal, temp, tint;
+
+  /// Dosya türüne göre değişen başlangıç değerleri.
+  final double sharpen, noiseColor;
 }
 
 typedef Frame = ({Uint8List pixels, Uint32List histogram});

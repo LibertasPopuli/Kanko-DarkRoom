@@ -9,7 +9,7 @@ import 'engine.dart';
 import 'store.dart';
 
 /// Bir kaydırıcının tanımı. [key], motordaki Settings alanının adıdır;
-/// [index] verilirse alan 8 renklik bir listedir (HSL).
+/// [index] verilirse alan [count] elemanlı bir listedir (HSL, renk tonlama).
 class Control {
   const Control(
     this.key,
@@ -18,11 +18,17 @@ class Control {
     this.max, {
     this.digits = 0,
     this.index,
+    this.count = 8,
+    this.initial = 0,
   });
   final String key, label;
   final double min, max;
   final int digits;
   final int? index;
+  final int count;
+
+  /// Dokunulmamışken geçerli değer.
+  final double initial;
 }
 
 const temp = Control('temp', 'Sıcaklık', 2000, 15000);
@@ -42,6 +48,36 @@ const colour = [
   Control('vibrance', 'Canlılık', -100, 100),
   Control('saturation', 'Doygunluk', -100, 100),
 ];
+const presence = [
+  Control('texture', 'Doku', -100, 100),
+  Control('clarity', 'Berraklık', -100, 100),
+  Control('dehaze', 'Pus giderme', -100, 100),
+];
+const detail = [
+  Control('sharpen', 'Keskinlik', 0, 100),
+  Control('sharpenRadius', 'Keskinlik yarıçapı', 0.5, 2, digits: 1, initial: 1),
+  Control('sharpenMask', 'Yalnızca kenarlar', 0, 100),
+  Control('noiseLuma', 'Kumlanma azaltma', 0, 100),
+  Control('noiseColor', 'Renkli kumlanma azaltma', 0, 100),
+];
+const effects = [
+  Control('vignette', 'Vinyet', -100, 100),
+  Control('vignetteMid', 'Vinyet orta noktası', 0, 100, initial: 50),
+  Control('vignetteFeather', 'Vinyet yumuşaklığı', 0, 100, initial: 50),
+  Control('grain', 'Film greni', 0, 100),
+  Control('grainSize', 'Gren boyu', 0, 100, initial: 50),
+];
+const gradeMix = [
+  Control('gradeBlend', 'Geçiş', 0, 100, initial: 50),
+  Control('gradeBalance', 'Denge', -100, 100),
+];
+const gradeKeys = [
+  'gradeHue',
+  'gradeSat',
+  'gradeLum',
+  'gradeBlend',
+  'gradeBalance',
+];
 const hslColours = [
   ('Kırmızı', ui.Color(0xFFE5484D)),
   ('Turuncu', ui.Color(0xFFF08A3C)),
@@ -55,6 +91,15 @@ const hslColours = [
 
 /// "Önce" görünümünde korunan, renge dokunmayan alanlar.
 const _geometry = {'crop', 'angle', 'rotate', 'flip'};
+
+/// Fotoğrafın kendisine özgü olan, görünüm uygulanınca değişmeyen alanlar.
+const _perPhoto = {'temp', 'tint', 'exposure'};
+final _look = {
+  for (final c in [...light, ...presence, ...colour, ...effects])
+    if (!_perPhoto.contains(c.key)) c.key,
+  'curve', 'hue', 'sat', 'lum', //
+  ...gradeKeys,
+};
 
 /// Ekrana çizilecek hazır görüntü ve neyi gösterdiği.
 class RenderedFrame {
@@ -98,7 +143,9 @@ class Editor extends ChangeNotifier {
   double defaultOf(Control c) => switch (c.key) {
     'temp' => photo?.info.temp ?? 6500,
     'tint' => photo?.info.tint ?? 0,
-    _ => 0,
+    'sharpen' => photo?.info.sharpen ?? 0,
+    'noiseColor' => photo?.info.noiseColor ?? 0,
+    _ => c.initial,
   };
   double valueOf(Control c) {
     final v = settings[c.key];
@@ -127,12 +174,57 @@ class Editor extends ChangeNotifier {
   Settings _with(Control c, double v) {
     if (c.index == null) return {...settings, c.key: v};
     final list = [
-      for (final x in settings[c.key] as List? ?? List.filled(8, 0))
+      for (final x in settings[c.key] as List? ?? List.filled(c.count, 0))
         (x as num).toDouble(),
     ];
     list[c.index!] = v;
     if (list.every((x) => x == 0)) return {...settings}..remove(c.key);
     return {...settings, c.key: list};
+  }
+
+  void setGrade(int range, double hue, double sat) {
+    Control c(String key) => Control(key, '', 0, 360, index: range, count: 4);
+    final before = settings;
+    settings = _with(c('gradeHue'), hue);
+    final next = _with(c('gradeSat'), sat);
+    settings = before;
+    _apply(next, gesture: 'grade$range');
+  }
+
+  /// Görünümü uygular; kırpma, beyaz dengesi ve pozlama fotoğrafta kalır.
+  void applyPreset(Settings preset) {
+    _apply({
+      for (final e in settings.entries)
+        if (!_look.contains(e.key)) e.key: e.value,
+      ...preset,
+    });
+    endGesture();
+  }
+
+  /// Hazır görünüm olarak kaydedilecek ayarlar.
+  Settings presetSettings({required bool all}) => {
+    for (final e in settings.entries)
+      if (all ? !_geometry.contains(e.key) : _look.contains(e.key))
+        e.key: e.value,
+  };
+
+  Settings? _copied;
+  bool get canPaste => _copied != null;
+  void copySettings() {
+    if (photo == null) return;
+    _copied = presetSettings(all: true);
+    notifyListeners();
+  }
+
+  void pasteSettings() {
+    final c = _copied;
+    if (c == null || !ready) return;
+    _apply({
+      for (final e in settings.entries)
+        if (_geometry.contains(e.key)) e.key: e.value,
+      ...c,
+    });
+    endGesture();
   }
 
   void resetAll() {

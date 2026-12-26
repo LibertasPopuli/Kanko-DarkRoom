@@ -3,6 +3,7 @@
 // uzayında, doğrusal 16 bit RGB. Renk dönüşümü ve ton işlemleri motorda yapılır.
 #include "libraw/libraw.h"
 #include <cstring>
+#include <ctime>
 #include <new>
 
 extern "C" {
@@ -14,7 +15,7 @@ struct NgRaw {
   float mul[3];     // uygulanmış beyaz dengesi çarpanları
   int32_t damaged; // dosyanın bir kısmı okunamadı
   float iso, shutter, aperture, focal;
-  char make[64], model[64];
+  char make[64], model[64], lens[128], date[20];
   void *owner;
 };
 
@@ -67,6 +68,11 @@ int ng_raw_decode(const uint8_t *buf, size_t len, NgRaw *out) {
     out->focal = o.focal_len;
     strncpy(out->make, lr->imgdata.idata.make, 63);
     strncpy(out->model, lr->imgdata.idata.model, 63);
+    strncpy(out->lens, lr->imgdata.lens.Lens, 127);
+    // LibRaw çekim saatini yerel saat sayarak çevirir; aynı yolla geri al.
+    if (o.timestamp > 0)
+      if (const tm *t = localtime(&o.timestamp))
+        strftime(out->date, sizeof out->date, "%Y:%m:%d %H:%M:%S", t);
     return 0;
   } catch (...) {
     return LIBRAW_UNSPECIFIED_ERROR;

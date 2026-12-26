@@ -8,6 +8,9 @@ Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
 
 - `engine/`: Rust motoru. LibRaw ile RAW açar, bütün renk işlemlerini wgpu ile ekran kartında yapar.
   - `src/develop.wgsl`: renk ve ton işlemleri
+  - `src/detail.wgsl`: komşuluk işlemleri (gürültü azaltma, doku, keskinlik); sonucu önbellekte kalır
+  - `src/noise.rs`, `src/guide.rs`: gürültü ölçümü ve yerel ışık haritası (gölge/ışık, berraklık, pus)
+  - `src/exif.rs`: çekim bilgilerinin JPEG'e taşınması
   - `src/color.rs`: Kelvin/ton modeli
   - `src/geometry.rs`, `src/curve.rs`: kırpma/döndürme ve ton eğrisi
   - `src/ffi.rs`: uygulamanın çağırdığı C arayüzü
@@ -59,3 +62,6 @@ RAW okuma: [LibRaw](https://www.libraw.org) (LGPL 2.1 / CDDL 1.0).
 Nikon HE/HE★ desteği için henüz numaralı sürümü çıkmamış geliştirme dalına sabitlendi.
 
 HEIC/AVIF okuma: [heifer](https://github.com/HarpeLm/Heifer) (MIT / Apache 2.0).
+
+Yazılımsal Vulkan (llvmpipe) testlerde `SIGILL` ile çökerse `GALLIUM_OVERRIDE_CPU_CAPS=avx` ile
+çalıştır; bazı sanal makinelerde işlemcinin desteklemediği komutlar üretiyor.

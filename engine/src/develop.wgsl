@@ -1,16 +1,25 @@
-// Negatif "banyo" shader'ı. Girdi: kamera uzayında doğrusal RGB.
+// Negatif "banyo" shader'ı. Girdi: detail.wgsl çıktısı, karekök ölçeğinde kamera RGB'si.
 struct Params {
     m0: vec4f, m1: vec4f, m2: vec4f,
     tone: vec4f,   // contrast, highlights, shadows, base_curve
     range: vec4f,  // siyah, beyaz, saturation, vibrance
-    flags: vec4f,  // hsl, eğri
+    flags: vec4f,  // hsl, eğri, renk tonlama, yerel ışık haritası
     mx: vec4f, my: vec4f, // çıktı pikseli -> doku pikseli; mx.w: kübik örnekleme
     bounds: vec4f,
+    guide: vec4f,  // doku pikseli -> harita pikseli: ölçek, kayma
+    view: vec4f,   // hedef pikseli -> çıktı pikseli: ölçek, kayma
+    size: vec4f,   // çıktı boyutu, tane boyu (çıktı pikseli), tane miktarı
+    local: vec4f,  // clarity, dehaze, vinyet miktarı, vinyet orta noktası
+    luma: vec4f,   // haritanın parlaklık katsayıları (kamera uzayı); w: vinyet yumuşaklığı
+    haze: vec4f,
+    grade: array<vec4f, 4>, // gölge, orta, ışık, genel: OKLab a, b, parlaklık
+    blend: vec4f,  // geçiş genişliği, denge
     hsl: array<vec4f, 8>,
     curve: array<vec4f, 256>,
 }
-@group(0) @binding(0) var src: texture_2d<u32>;
+@group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> p: Params;
+@group(0) @binding(2) var guide: texture_2d<f32>;
 
 const LUMA = vec3f(0.2627, 0.6780, 0.0593); // Rec.2020
 const GREY = 0.18;
@@ -40,7 +49,23 @@ fn srgb_encode(v: vec3f) -> vec3f {
 
 fn texel(p: vec2i) -> vec3f {
     let q = clamp(p, vec2i(0), vec2i(textureDimensions(src)) - 1);
-    return vec3f(textureLoad(src, q, 0).rgb) / 65535.0;
+    let v = textureLoad(src, q, 0).rgb;
+    return v * v;
+}
+
+// guide.rs'teki katsayılar; harita küçük olduğundan elle ara değerlenir.
+fn guide_at(s: vec2f) -> vec4f {
+    let g = s * p.guide.xy + p.guide.zw - 0.5;
+    let hi = vec2i(textureDimensions(guide)) - 1;
+    let b = floor(g);
+    let f = g - b;
+    let i = vec2i(b);
+    let z = vec2i(0);
+    return mix(
+        mix(textureLoad(guide, clamp(i, z, hi), 0), textureLoad(guide, clamp(i + vec2i(1, 0), z, hi), 0), f.x),
+        mix(textureLoad(guide, clamp(i + vec2i(0, 1), z, hi), 0), textureLoad(guide, clamp(i + vec2i(1, 1), z, hi), 0), f.x),
+        f.y,
+    );
 }
 
 fn bilinear(s: vec2f) -> vec3f {
@@ -132,6 +157,41 @@ fn apply_hsl(rgb: vec3f) -> vec3f {
     return from_oklab(vec3f(l2, c2 * cos(h2), c2 * sin(h2)));
 }
 
+// Gölge, orta ton ve ışıklara ayrı renk.
+fn apply_grade(rgb: vec3f) -> vec3f {
+    var lab = to_oklab(max(rgb, vec3f(0.0)));
+    let mid = 0.5 - 0.25 * p.blend.y;
+    let wide = 0.08 + 0.42 * p.blend.x;
+    let t = clamp(lab.x, 0.0, 1.0);
+    let sh = 1.0 - smoothstep(mid - 0.2 - wide * 0.5, mid - 0.2 + wide, t);
+    let hi = smoothstep(mid + 0.2 - wide, mid + 0.2 + wide * 0.5, t);
+    let md = (1.0 - sh) * (1.0 - hi);
+    let g = p.grade[0] * sh + p.grade[1] * md + p.grade[2] * hi + p.grade[3];
+    // Tam siyah ve tam beyaz uçlarda renk azalır.
+    let tint = g.xy * mix(0.35, 1.0, smoothstep(0.0, 0.25, t)) * (1.0 - 0.6 * smoothstep(0.9, 1.0, t));
+    let l = clamp(lab.x + g.z * 0.2 * (0.3 + 0.7 * t), 0.0, 1.0);
+    return from_oklab(vec3f(l, lab.yz + tint));
+}
+
+fn hash(q: vec2i) -> f32 {
+    var h = u32(q.x) * 0x9E3779B1u ^ u32(q.y) * 0x85EBCA77u;
+    h = (h ^ (h >> 15u)) * 0x2C1B3C6Du;
+    h = (h ^ (h >> 12u)) * 0x297A2D39u;
+    return f32((h ^ (h >> 15u)) >> 8u) / 8388607.5 - 1.0;
+}
+
+fn value_noise(q: vec2f) -> f32 {
+    let b = floor(q);
+    let f = q - b;
+    let u = f * f * (3.0 - 2.0 * f);
+    let i = vec2i(b);
+    return mix(
+        mix(hash(i), hash(i + vec2i(1, 0)), u.x),
+        mix(hash(i + vec2i(0, 1)), hash(i + vec2i(1, 1)), u.x),
+        u.y,
+    );
+}
+
 fn apply_curve(v: vec3f) -> vec3f {
     let f = clamp(v, vec3f(0.0), vec3f(1.0)) * 255.0;
     let i = min(vec3u(f), vec3u(254u));
@@ -149,15 +209,43 @@ fn apply_curve(v: vec3f) -> vec3f {
     if (any(s < p.bounds.xy) || any(s > p.bounds.zw)) { return vec4f(0.0, 0.0, 0.0, 1.0); }
     var cam: vec3f;
     if (p.mx.w > 0.5) { cam = bicubic(s); } else { cam = bilinear(s); }
+    let l0 = log2(max(dot(p.luma.xyz, cam), 1e-5));
+    var over = 0.0; // pikselin çevresinden kaç EV parlak olduğu
+    if (p.flags.w > 0.5) {
+        let g = guide_at(s);
+        over = l0 - (g.x * l0 + g.y);
+        let ratio = cam / p.haze.rgb;
+        // Pikselin kendisinden fazlası pus olamaz; yoksa koyu bölgeler siyaha ezilir.
+        let veil = clamp(g.z * l0 + g.w, 0.0, 0.7 * min(ratio.r, min(ratio.g, ratio.b)));
+        let k = p.local.y;
+        if (k > 0.0) {
+            let t = max(1.0 - k * veil, 0.15);
+            cam = max((cam - p.haze.rgb) / t + p.haze.rgb, vec3f(0.0));
+        } else if (k < 0.0) {
+            cam = mix(cam, p.haze.rgb, -k * (0.15 + 0.5 * veil));
+        }
+    }
     var c = vec3f(dot(p.m0.xyz, cam), dot(p.m1.xyz, cam), dot(p.m2.xyz, cam));
 
-    // Açık/koyu bölgeler: parlaklığa bağlı pozlama. Eğimler ton sırası
-    // hiçbir ayarda tersine dönmeyecek kadar küçük seçildi.
+    // Açık/koyu bölgeler: çevrenin parlaklığına bağlı pozlama. Komşu piksellerin
+    // hepsi aynı oranda değiştiği için yerel kontrast ve detay korunur.
     let y = max(dot(c, LUMA), 1e-6);
-    let ev = log2(y / GREY);
+    let ev = log2(y / GREY) - over;
     let hi = smoothstep(-1.0, 2.5, ev);
     let sh = 1.0 - smoothstep(-5.0, 0.5, ev);
-    c *= exp2(p.tone.y * 1.5 * hi + p.tone.z * 2.0 * sh);
+    var gain = p.tone.y * 1.5 * hi + p.tone.z * 2.0 * sh;
+    // Clarity: orta tonlarda yerel kontrast.
+    let midtone = smoothstep(-7.0, -3.0, ev) * (1.0 - smoothstep(1.0, 3.0, ev));
+    gain += p.local.x * 1.15 * midtone * over / (1.0 + 0.6 * abs(over));
+    // Vinyet, kırpılmış karenin kenarlarına göre.
+    let out = pos.xy * p.view.xy + p.view.zw;
+    if (p.local.z != 0.0) {
+        let q = (out / p.size.xy * 2.0 - 1.0) / 1.41421356;
+        let start = p.local.w;
+        let soft = 0.05 + p.luma.w;
+        gain += p.local.z * 2.5 * smoothstep(start - soft, start + soft, length(q));
+    }
+    c *= exp2(gain);
 
     // Doygunluk; vibrance zaten doygun renklere daha az dokunur.
     let l = dot(c, LUMA);
@@ -173,6 +261,12 @@ fn apply_curve(v: vec3f) -> vec3f {
     v = clamp((v - p.range.x) / (p.range.y - p.range.x), vec3f(0.0), vec3f(1.0));
     v = mix(v, v * v * (3.0 - 2.0 * v), p.tone.x * 0.8);
     if (p.flags.y > 0.5) { v = apply_curve(v); }
+    if (p.size.w > 0.0) {
+        // Uzaktan bakınca taneler birbirine karışır; küçültülmüş görünümde azalt.
+        let n = value_noise(out / p.size.z) + 0.5 * value_noise(out / p.size.z * 2.3 + 71.0);
+        let l = dot(v, LUMA);
+        v += n * p.size.w * min(p.size.z / p.view.x, 1.0) * (0.3 + 0.7 * smoothstep(0.0, 0.3, l)) * (1.0 - 0.7 * smoothstep(0.6, 1.0, l));
+    }
     c = pow(clamp(v, vec3f(0.0), vec3f(1.0)), vec3f(2.2));
 
     // Rec.2020 -> sRGB
@@ -182,5 +276,6 @@ fn apply_curve(v: vec3f) -> vec3f {
         dot(vec3f(-0.0181508, -0.1005789, 1.1187297), c),
     );
     if (p.flags.x > 0.5) { rgb = apply_hsl(rgb); }
+    if (p.flags.z > 0.5) { rgb = apply_grade(rgb); }
     return vec4f(srgb_encode(clamp(rgb, vec3f(0.0), vec3f(1.0))), 1.0);
 }

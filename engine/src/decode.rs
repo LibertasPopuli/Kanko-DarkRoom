@@ -19,7 +19,13 @@ pub struct Source {
     pub is_raw: bool,
     /// Dosyanın bir kısmı okunamadı.
     pub damaged: bool,
-    pub camera: String,
+    pub make: String,
+    pub model: String,
+    pub lens: String,
+    /// EXIF biçiminde çekim tarihi.
+    pub date: String,
+    /// RAW dışındaki dosyalarda özgün EXIF verisi.
+    pub exif: Option<Vec<u8>>,
     pub iso: f32,
     pub shutter: f32,
     pub aperture: f32,
@@ -41,6 +47,8 @@ struct NgRaw {
     focal: f32,
     make: [c_char; 64],
     model: [c_char; 64],
+    lens: [c_char; 128],
+    date: [c_char; 20],
     owner: *mut c_void,
 }
 unsafe extern "C" {
@@ -87,7 +95,8 @@ fn heif(bytes: &[u8]) -> Result<Source, String> {
         .flat_map(|p| [px(p[0]), px(p[1]), px(p[2])])
         .collect();
     let rgb = image::ImageBuffer::from_raw(img.width, img.height, data).ok_or("HEIC/AVIF verisi eksik")?;
-    Ok(from_srgb(rgb))
+    let exif = heifer::read_metadata(bytes).ok().and_then(|m| m.exif).map(|e| e.to_vec());
+    Ok(from_srgb(rgb, exif))
 }
 
 fn mat(m: &[f32; 9]) -> Mat3 {
@@ -128,7 +137,11 @@ fn raw(bytes: &[u8]) -> Result<Source, String> {
         mul,
         is_raw: true,
         damaged: r.damaged != 0,
-        camera: format!("{} {}", s(&r.make), s(&r.model)).trim().to_string(),
+        make: s(&r.make),
+        model: s(&r.model),
+        lens: s(&r.lens),
+        date: s(&r.date),
+        exif: None,
         iso: r.iso,
         shutter: r.shutter,
         aperture: r.aperture,
@@ -144,16 +157,17 @@ fn standard(bytes: Vec<u8>) -> Result<Source, String> {
     let mut dec = reader.into_decoder().map_err(err)?;
     let orientation = dec.orientation().map_err(err)?;
     let icc = dec.icc_profile().ok().flatten();
+    let exif = dec.exif_metadata().ok().flatten();
     let mut img = image::DynamicImage::from_decoder(dec).map_err(err)?;
     img.apply_orientation(orientation);
     let mut rgb = img.into_rgb16();
     if let Some(icc) = icc {
         to_srgb(&mut rgb, &icc);
     }
-    Ok(from_srgb(rgb))
+    Ok(from_srgb(rgb, exif))
 }
 
-fn from_srgb(rgb: image::ImageBuffer<image::Rgb<u16>, Vec<u16>>) -> Source {
+fn from_srgb(rgb: image::ImageBuffer<image::Rgb<u16>, Vec<u16>>, exif: Option<Vec<u8>>) -> Source {
     let lut: Vec<u16> = (0..=65535u32)
         .map(|i| {
             let v = i as f64 / 65535.0;
@@ -174,7 +188,11 @@ fn from_srgb(rgb: image::ImageBuffer<image::Rgb<u16>, Vec<u16>>) -> Source {
         mul: [1.0; 3],
         is_raw: false,
         damaged: false,
-        camera: String::new(),
+        make: String::new(),
+        model: String::new(),
+        lens: String::new(),
+        date: String::new(),
+        exif,
         iso: 0.0,
         shutter: 0.0,
         aperture: 0.0,

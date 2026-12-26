@@ -14,6 +14,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'editor.dart';
 import 'panel.dart';
 import 'photo_view.dart';
+import 'presets.dart';
 import 'updater.dart';
 
 void main(List<String> args) => runApp(NegatifApp(initial: args.firstOrNull));
@@ -78,6 +79,7 @@ class EditorPage extends StatefulWidget {
 class _EditorPageState extends State<EditorPage> {
   final editor = Editor();
   final updater = Updater();
+  final presets = PresetStore();
   late final AppLifecycleListener _lifecycle;
 
   @override
@@ -92,6 +94,7 @@ class _EditorPageState extends State<EditorPage> {
         return AppExitResponse.exit;
       },
     );
+    unawaited(presets.load());
     if (kReleaseMode) unawaited(updater.check());
     if (widget.initial case final path?) {
       WidgetsBinding.instance.addPostFrameCallback((_) => editor.open(path));
@@ -216,6 +219,12 @@ class _EditorPageState extends State<EditorPage> {
     );
   }
 
+  void _copy() {
+    if (!editor.ready) return;
+    editor.copySettings();
+    _say('Ayarlar kopyalandı');
+  }
+
   void _endCrop() => editor.cropping = false;
 
   @override
@@ -241,6 +250,18 @@ class _EditorPageState extends State<EditorPage> {
         ): editor.redo,
         SingleActivator(LogicalKeyboardKey.keyY, meta: meta, control: !meta):
             editor.redo,
+        SingleActivator(
+          LogicalKeyboardKey.keyC,
+          meta: meta,
+          control: !meta,
+          shift: true,
+        ): _copy,
+        SingleActivator(
+          LogicalKeyboardKey.keyV,
+          meta: meta,
+          control: !meta,
+          shift: true,
+        ): editor.pasteSettings,
       },
       const SingleActivator(LogicalKeyboardKey.keyR): () =>
           editor.cropping = !editor.cropping,
@@ -273,7 +294,7 @@ class _EditorPageState extends State<EditorPage> {
                 color: Theme.of(context).colorScheme.surface,
                 child: editor.cropping
                     ? CropPanel(editor: editor)
-                    : Panel(editor: editor),
+                    : Panel(editor: editor, presets: presets),
               );
               return wide
                   ? Row(
@@ -352,6 +373,16 @@ class _EditorPageState extends State<EditorPage> {
             PopupMenuButton<void>(
               tooltip: 'Diğer',
               itemBuilder: (_) => [
+                PopupMenuItem(
+                  enabled: ready,
+                  onTap: _copy,
+                  child: const Text('Ayarları kopyala (Ctrl+Shift+C)'),
+                ),
+                PopupMenuItem(
+                  enabled: ready && editor.canPaste,
+                  onTap: editor.pasteSettings,
+                  child: const Text('Ayarları yapıştır (Ctrl+Shift+V)'),
+                ),
                 PopupMenuItem(
                   enabled: ready && editor.edited,
                   onTap: editor.resetAll,

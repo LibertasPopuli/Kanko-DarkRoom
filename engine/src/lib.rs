@@ -2,9 +2,12 @@
 mod color;
 pub mod curve;
 mod decode;
+mod exif;
 pub mod ffi;
 pub mod geometry;
 mod gpu;
+mod guide;
+mod noise;
 mod settings;
 
 pub use settings::Settings;
@@ -20,12 +23,18 @@ use std::sync::Mutex;
 const TILE: u32 = 2048;
 /// Histogram, görünümden bağımsız olarak fotoğrafın bu boydaki kopyasından çıkarılır.
 const HISTOGRAM: u32 = 512;
+/// Komşuluk işlemlerinin eriştiği uzaklık (piksel): gürültü 62, doku 30, keskinlik 4.
+const REACH: f64 = 96.0;
 
 pub struct Photo {
     path: PathBuf,
     src: Source,
     /// Yarı yarıya küçültülmüş kopyalar; `src` sıfırıncı düzeydir.
     levels: Vec<Level>,
+    noise: [noise::Noise; noise::SCALES],
+    guide: wgpu::TextureView,
+    guide_size: [f64; 2],
+    haze: [f32; 3],
     view: Mutex<Slot>,
     histogram: Mutex<Slot>,
 }
@@ -40,6 +49,8 @@ struct Level {
 #[derive(Default)]
 struct Slot {
     tile: Option<(TileRect, gpu::Tile)>,
+    /// `tile`a uygulanmış komşuluk işlemleri.
+    detail: Vec<(gpu::Pass, gpu::Step)>,
     target: Option<gpu::Target>,
 }
 
@@ -84,6 +95,9 @@ pub struct Info {
     pub temp: f64,
     pub tint: f64,
     pub gpu: String,
+    /// RAW'da farklı olan başlangıç değerleri.
+    pub sharpen: f64,
+    pub noise_color: f64,
 }
 
 /// R, G, B için 256'şar kutu.
@@ -92,7 +106,7 @@ pub type Histogram = [u32; 768];
 impl Photo {
     pub fn open(path: &Path) -> Result<Photo, String> {
         let src = decode::open(path)?;
-        gpu::gpu()?;
+        let gpu = gpu::gpu()?;
         let mut levels: Vec<Level> = Vec::new();
         loop {
             let (w, h, data) = match levels.last() {
@@ -105,7 +119,16 @@ impl Photo {
             let next = halve(w, h, data);
             levels.push(next);
         }
-        Ok(Photo { path: path.to_owned(), src, levels, view: Mutex::default(), histogram: Mutex::default() })
+        let all = || {
+            std::iter::once((src.width, src.height, &src.data[..]))
+                .chain(levels.iter().map(|l| (l.width, l.height, &l.data[..])))
+        };
+        let noise = noise::estimate(all());
+        let (w, h, data) = all().last().unwrap();
+        let g = guide::Guide::new(w, h, data, &settings::guide_luma(&src));
+        let guide = gpu.guide(g.width, g.height, &g.data);
+        let guide_size = [g.width as f64, g.height as f64];
+        Ok(Photo { path: path.to_owned(), src, levels, noise, guide, guide_size, haze: g.haze, view: Mutex::default(), histogram: Mutex::default() })
     }
 
     pub fn info(&self) -> Info {
@@ -116,7 +139,7 @@ impl Photo {
             height: s.height,
             is_raw: s.is_raw,
             damaged: s.damaged,
-            camera: s.camera.clone(),
+            camera: format!("{} {}", s.make, s.model).trim().to_string(),
             iso: s.iso,
             shutter: s.shutter,
             aperture: s.aperture,
@@ -124,6 +147,8 @@ impl Photo {
             temp,
             tint,
             gpu: gpu::gpu().map(|g| g.name.clone()).unwrap_or_default(),
+            sharpen: if s.is_raw { settings::RAW_SHARPEN } else { 0.0 },
+            noise_color: if s.is_raw { settings::RAW_NOISE_COLOR } else { 0.0 },
         }
     }
 
@@ -196,12 +221,18 @@ impl Photo {
         };
 
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let Slot { tile, target } = &mut *slot;
+        let Slot { tile, detail, target } = &mut *slot;
         if !tile.as_ref().is_some_and(|(r, _)| *r == rect) {
             let reuse = tile.take().filter(|(_, t)| t.width == rect.width && t.height == rect.height);
             let t = reuse.map_or_else(|| gpu.tile(rect.width, rect.height), |(_, t)| t);
             gpu.upload(&t, &self.pixels(&rect));
             *tile = Some((rect, t));
+            detail.clear();
+        }
+        let steps = settings.detail(&self.src, &self.noise, rect.level);
+        if *detail != steps {
+            gpu.run_detail(&mut tile.as_mut().unwrap().1, &steps);
+            *detail = steps;
         }
         if !target.as_ref().is_some_and(|t| t.width == view.out_width && t.height == view.out_height) {
             *target = Some(gpu.target(view.out_width, view.out_height));
@@ -209,7 +240,7 @@ impl Photo {
 
         let f = (1u64 << level) as f64;
         let origin = [rect.x as f64, rect.y as f64];
-        let mut params = settings.params(&self.src);
+        let mut params = settings.params(&self.src, self.haze);
         for i in 0..2 {
             params.map[i] =
                 [(map[i][0] / f) as f32, (map[i][1] / f) as f32, (map[i][2] / f - origin[i]) as f32, 0.0];
@@ -223,7 +254,19 @@ impl Photo {
             edge(self.src.width, 0),
             edge(self.src.height, 1),
         ];
-        gpu.render(&tile.as_ref().unwrap().1, target.as_ref().unwrap(), &params, row)
+        let full = [self.src.width as f64, self.src.height as f64];
+        let g: [f64; 2] = std::array::from_fn(|i| f / full[i] * self.guide_size[i]);
+        params.guide = [g[0], g[1], g[0] * origin[0], g[1] * origin[1]].map(|v| v as f32);
+        params.view = [kx, ky, view.x, view.y].map(|v| v as f32);
+        let long = geo.width.max(geo.height) as f32;
+        params.size[0] = geo.width as f32;
+        params.size[1] = geo.height as f32;
+        params.size[2] = (params.size[2] * long).max(1.0);
+        if view.uncropped {
+            // Vinyet kırpılmış kareye göredir; kırpma ekranında gösterilmez.
+            params.hide_vignette();
+        }
+        gpu.render(&tile.as_ref().unwrap().1, target.as_ref().unwrap(), &self.guide, &params, row)
     }
 
     /// Görünüm için gereken kaynak bölgesi (örnekleme payıyla).
@@ -233,11 +276,13 @@ impl Photo {
             l => (self.levels[l - 1].width, self.levels[l - 1].height),
         };
         let f = (1u64 << level) as f64;
+        // Komşuluk işlemlerinin en uzağa bakanı; parçalar arasında iz kalmasın.
+        let pad = (REACH / f).ceil() + 2.0;
         let (ow, oh) = (view.out_width as f64, view.out_height as f64);
         let span = |m: &[f64; 3], full: u32| {
             let c = [m[2], m[0] * ow + m[2], m[1] * oh + m[2], m[0] * ow + m[1] * oh + m[2]];
-            let lo = c.iter().cloned().fold(f64::MAX, f64::min) / f - 2.0;
-            let hi = c.iter().cloned().fold(f64::MIN, f64::max) / f + 2.0;
+            let lo = c.iter().cloned().fold(f64::MAX, f64::min) / f - pad;
+            let hi = c.iter().cloned().fold(f64::MIN, f64::max) / f + pad;
             let a = lo.floor().clamp(0.0, full as f64 - 1.0) as u32;
             let b = hi.ceil().clamp(a as f64 + 1.0, full as f64) as u32;
             (a, b - a)
@@ -302,8 +347,17 @@ impl Photo {
         }
         let img = self.develop_full(settings)?;
         let mut buf = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100))
-            .encode_image(&img)
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
+        let exif = match &self.src.exif {
+            Some(e) => exif::adapt(e.clone()),
+            None if self.src.is_raw => Some(exif::build(&self.src)),
+            None => None,
+        };
+        if let Some(e) = exif {
+            // Çekim bilgisi yazılamasa da fotoğraf kaydedilsin.
+            let _ = image::ImageEncoder::set_exif_metadata(&mut enc, e);
+        }
+        enc.encode_image(&img)
             .map_err(|e| format!("JPEG oluşturulamadı: {e}"))?;
         std::fs::write(path, buf).map_err(|e| format!("Dosya kaydedilemedi: {e}"))
     }

@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:negatif/crop.dart';
 import 'package:negatif/editor.dart';
 import 'package:negatif/engine.dart';
+import 'package:negatif/presets.dart';
 import 'package:negatif/store.dart';
 
 Future<void> settle(Editor e, bool Function() done) async {
@@ -13,6 +14,13 @@ Future<void> settle(Editor e, bool Function() done) async {
     await Future<void>.delayed(const Duration(milliseconds: 25));
   }
   expect(done(), isTrue, reason: 'zaman aşımı: ${e.error}');
+}
+
+/// [act] sonrasında yeni bir kare çizilmesini bekler.
+Future<void> redraw(Editor e, void Function() act) async {
+  final old = e.histogram;
+  act();
+  await settle(e, () => e.error != null || !identical(old, e.histogram));
 }
 
 Future<File> grey(Directory dir) async {
@@ -195,5 +203,62 @@ void main() {
         }
       }
     }
+  });
+
+  testWidgets('görünüm ve kopyalama kırpmayı ve pozlamayı korur', (t) async {
+    await t.runAsync(() async {
+      await e.open((await grey(dir)).path);
+      e.set(exposure, 1);
+      e.set(const Control('grain', '', 0, 100), 40);
+      const crop = ui.Rect.fromLTWH(0, 0, 0.5, 0.5);
+      e.setCrop(crop);
+      e.applyPreset(builtInPresets.first.settings);
+      expect(e.valueOf(exposure), 1);
+      expect(e.crop, crop);
+      expect(e.settings.containsKey('grain'), isFalse);
+      expect(e.settings['vibrance'], 35.0);
+
+      e.copySettings();
+      e.resetAll();
+      e.setCrop(const ui.Rect.fromLTWH(0.5, 0.5, 0.5, 0.5));
+      e.pasteSettings();
+      expect(e.crop.left, 0.5);
+      expect(e.valueOf(exposure), 1);
+      expect(e.settings['vibrance'], 35.0);
+      e.undo();
+      expect(e.settings.keys, ['crop']);
+
+      e.setGrade(2, 40, 30);
+      expect(e.settings['gradeHue'], [0, 0, 40, 0]);
+      expect(e.settings['gradeSat'], [0, 0, 30, 0]);
+      e.undo();
+      expect(e.settings.keys, ['crop']);
+    });
+  });
+
+  testWidgets('hazır görünümlerin hepsi motorda çalışır', (t) async {
+    await t.runAsync(() async {
+      await e.open((await grey(dir)).path);
+      await redraw(e, () => e.setView(_view));
+      for (final v in builtInPresets) {
+        await redraw(e, () => e.applyPreset(v.settings));
+        expect(e.error, isNull, reason: v.name);
+      }
+    });
+  });
+
+  test('kullanıcı görünümleri saklanır', () async {
+    final a = PresetStore(dir);
+    await a.add('Benim', {'contrast': 10.0});
+    await a.add('Diğer', {'grain': 5.0});
+    await a.add('Benim', {'contrast': 20.0});
+    final b = PresetStore(dir);
+    await b.load();
+    expect([for (final v in b.items) v.name], ['Diğer', 'Benim']);
+    expect(b.items.last.settings, {'contrast': 20.0});
+    await b.remove('Benim');
+    final c = PresetStore(dir);
+    await c.load();
+    expect(c.items, hasLength(1));
   });
 }
