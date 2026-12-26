@@ -1,6 +1,6 @@
 # Kanko DarkRoom
 
-Fotoğraf düzenleyici. RAW (NEF, CR2, CR3, ARW, RAF, DNG…), JPEG, PNG, TIFF, WebP, BMP ve GIF açar.
+Fotoğraf düzenleyici. RAW (NEF, CR2, CR3, ARW, RAF, DNG…), JPEG, PNG, HEIC, AVIF, TIFF, WebP, BMP ve GIF açar.
 Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
 Şu an ilk prototip aşamasında.
 
@@ -42,3 +42,6 @@ NEGATIF_RAWS=/raw/klasoru NEGATIF_OUT=/cikti cargo test --release -- --ignored -
 ## Üçüncü taraf
 
 RAW okuma: [LibRaw](https://www.libraw.org) (LGPL 2.1 / CDDL 1.0).
+Nikon HE/HE★ desteği için henüz numaralı sürümü çıkmamış geliştirme dalına sabitlendi.
+
+HEIC/AVIF okuma: [heifer](https://github.com/HarpeLm/Heifer) (MIT / Apache 2.0).

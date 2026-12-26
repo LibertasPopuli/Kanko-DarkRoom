@@ -1,4 +1,4 @@
-//! Dosya açma: RAW (LibRaw) ve JPEG, PNG, TIFF, WebP, BMP, GIF.
+//! Dosya açma: RAW (LibRaw) ve JPEG, PNG, TIFF, WebP, BMP, GIF, HEIC, AVIF.
 use crate::color::{self, Mat3, Vec3};
 use image::ImageDecoder;
 use rayon::prelude::*;
@@ -62,10 +62,32 @@ fn is_standard(bytes: &[u8], ext: &str) -> bool {
 pub fn open(path: &Path) -> Result<Source, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     let bytes = std::fs::read(path).map_err(|e| format!("Dosya okunamadı: {e}"))?;
-    if bytes.get(4..8) == Some(b"ftyp") && matches!(bytes.get(8..12), Some(b"heic" | b"heix" | b"mif1" | b"avif")) {
-        return Err("HEIC ve AVIF fotoğraflar henüz desteklenmiyor.".into());
+    if is_heif(&bytes) {
+        heif(&bytes)
+    } else if is_standard(&bytes, &ext) {
+        standard(bytes)
+    } else {
+        raw(&bytes)
     }
-    if is_standard(&bytes, &ext) { standard(bytes) } else { raw(&bytes) }
+}
+
+/// HEIC/AVIF. CR3 de aynı kapsayıcıyı kullanır ama markası "crx "dır.
+fn is_heif(bytes: &[u8]) -> bool {
+    bytes.get(4..8) == Some(b"ftyp") && bytes.get(8..12).is_some_and(|b| b != b"crx ")
+}
+
+/// Kırpma, döndürme ve renk profili (iPhone'da Display P3) çözücüde uygulanır.
+fn heif(bytes: &[u8]) -> Result<Source, String> {
+    let img = heifer::decode_srgb(bytes).map_err(|e| format!("HEIC/AVIF açılamadı: {e}"))?;
+    let max = (1u32 << img.bit_depth) - 1;
+    let px = |v: u16| ((v as u32 * 65535 + max / 2) / max).min(65535) as u16;
+    let data = img
+        .data
+        .chunks_exact(4)
+        .flat_map(|p| [px(p[0]), px(p[1]), px(p[2])])
+        .collect();
+    let rgb = image::ImageBuffer::from_raw(img.width, img.height, data).ok_or("HEIC/AVIF verisi eksik")?;
+    Ok(from_srgb(rgb))
 }
 
 fn mat(m: &[f32; 9]) -> Mat3 {
@@ -128,6 +150,10 @@ fn standard(bytes: Vec<u8>) -> Result<Source, String> {
     if let Some(icc) = icc {
         to_srgb(&mut rgb, &icc);
     }
+    Ok(from_srgb(rgb))
+}
+
+fn from_srgb(rgb: image::ImageBuffer<image::Rgb<u16>, Vec<u16>>) -> Source {
     let lut: Vec<u16> = (0..=65535u32)
         .map(|i| {
             let v = i as f64 / 65535.0;
@@ -138,7 +164,7 @@ fn standard(bytes: Vec<u8>) -> Result<Source, String> {
     let (width, height) = rgb.dimensions();
     let mut data = rgb.into_raw();
     data.par_iter_mut().for_each(|v| *v = lut[*v as usize]);
-    Ok(Source {
+    Source {
         width,
         height,
         data,
@@ -153,7 +179,7 @@ fn standard(bytes: Vec<u8>) -> Result<Source, String> {
         shutter: 0.0,
         aperture: 0.0,
         focal: 0.0,
-    })
+    }
 }
 
 /// Gömülü renk profili (ör. Display P3) varsa sRGB'ye çevirir; bozuk profil yok sayılır.

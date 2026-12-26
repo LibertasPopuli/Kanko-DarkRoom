@@ -10,6 +10,7 @@ crate-type = ["lib", "cdylib"]
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
 half = { version = "2.7", features = ["bytemuck"] }
+heifer = { version = "1.10", default-features = false, features = ["heic", "avif"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 moxcms = "0.8"
 pollster = "1"

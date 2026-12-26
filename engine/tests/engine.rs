@@ -41,6 +41,20 @@ fn opens_every_standard_format() {
     }
 }
 
+/// tests/data: dört renkli çeyrek; sol üst kırmızı, sağ üst yeşil, sol alt mavi, sağ alt gri.
+#[test]
+fn opens_heic_and_avif() {
+    for name in ["quad.heic", "quad.avif"] {
+        let p = Photo::open(&PathBuf::from("tests/data").join(name)).unwrap();
+        let img = p.develop_full(&Settings::default()).unwrap();
+        assert_eq!(img.dimensions(), (128, 96));
+        for (x, y, want) in [(30, 20, [200, 40, 40]), (90, 20, [40, 200, 40]), (30, 70, [40, 40, 200]), (90, 70, [128; 3])] {
+            let got = img.get_pixel(x, y).0;
+            assert!(got.iter().zip(want).all(|(a, b): (&u8, u8)| a.abs_diff(b) <= 4), "{name} {got:?} {want:?}");
+        }
+    }
+}
+
 #[test]
 fn as_shot_white_balance_is_neutral_and_warmer_is_warmer() {
     let p = Photo::open(&png("wb.png", 8, 8, |_, _| [128; 3])).unwrap();
@@ -108,7 +122,7 @@ fn real_raws() {
     for e in std::fs::read_dir(dir).unwrap() {
         let path = e.unwrap().path();
         let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        if !["cr2", "cr3", "nef", "arw", "raf", "dng", "kdc", "x3f"].contains(&ext.as_str()) {
+        if !["cr2", "cr3", "nef", "arw", "raf", "dng", "kdc", "x3f", "heic", "heif", "hif", "avif"].contains(&ext.as_str()) {
             continue;
         }
         let t = std::time::Instant::now();

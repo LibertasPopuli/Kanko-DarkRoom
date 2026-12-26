@@ -35,6 +35,16 @@ void main(List<String> args) => build(args, (input, output) async {
     final ios = os == OS.iOS;
     env[ios ? 'IPHONEOS_DEPLOYMENT_TARGET' : 'MACOSX_DEPLOYMENT_TARGET'] =
         '${ios ? code.iOS.deploymentVersion.major : code.macOS.deploymentVersion.major}.0';
+    if (!ios) {
+      // Xcode içinden çağrılınca derleyici SDK'yı kendiliğinden bulamıyor.
+      final sdk = await Process.run('xcrun', [
+        '--sdk',
+        'macosx',
+        '--show-sdk-path',
+      ]);
+      if (sdk.exitCode != 0) throw Exception('macOS SDK yok: ${sdk.stderr}');
+      env['SDKROOT'] = (sdk.stdout as String).trim();
+    }
     // Flutter paketlerken kütüphanenin kayıtlı yolunu değiştirir; yer bırak.
     flags.add('-Clink-arg=-Wl,-headerpad_max_install_names');
   }
