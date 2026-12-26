@@ -1,4 +1,4 @@
-//! Dosya açma: RAW (LibRaw) ve JPEG/PNG/TIFF.
+//! Dosya açma: RAW (LibRaw) ve JPEG, PNG, TIFF, WebP, BMP, GIF.
 use crate::color::{self, Mat3, Vec3};
 use image::ImageDecoder;
 use rayon::prelude::*;
@@ -51,12 +51,20 @@ unsafe extern "C" {
 
 /// CR2, NEF, DNG gibi RAW'lar da TIFF imzası taşır; bu yüzden TIFF'te uzantıya bakılır.
 fn is_standard(bytes: &[u8], ext: &str) -> bool {
-    bytes.starts_with(&[0xFF, 0xD8, 0xFF]) || bytes.starts_with(b"\x89PNG") || matches!(ext, "tif" | "tiff")
+    use image::ImageFormat::*;
+    match image::guess_format(bytes) {
+        Ok(Jpeg | Png | WebP | Bmp | Gif) => true,
+        Ok(Tiff) => matches!(ext, "tif" | "tiff"),
+        _ => false,
+    }
 }
 
 pub fn open(path: &Path) -> Result<Source, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     let bytes = std::fs::read(path).map_err(|e| format!("Dosya okunamadı: {e}"))?;
+    if bytes.get(4..8) == Some(b"ftyp") && matches!(bytes.get(8..12), Some(b"heic" | b"heix" | b"mif1" | b"avif")) {
+        return Err("HEIC ve AVIF fotoğraflar henüz desteklenmiyor.".into());
+    }
     if is_standard(&bytes, &ext) { standard(bytes) } else { raw(&bytes) }
 }
 

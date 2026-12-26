@@ -28,6 +28,20 @@ fn default_settings_leave_standard_images_unchanged() {
 }
 
 #[test]
+fn opens_every_standard_format() {
+    // Uzantı yanlış olsa da içerikten tanınmalı (TIFF hariç; RAW'larla aynı imzayı taşır).
+    for (ext, name) in [("png", "x.dat"), ("jpg", "x.nef"), ("webp", "y.dat"), ("bmp", "z.dat"), ("gif", "w.dat"), ("tiff", "t.tiff")] {
+        let made = tmp(&format!("fmt.{ext}"));
+        image::RgbImage::from_pixel(32, 16, image::Rgb([128; 3])).save(&made).unwrap();
+        let path = tmp(name);
+        std::fs::rename(&made, &path).unwrap();
+        let p = Photo::open(&path).unwrap_or_else(|e| panic!("{ext}: {e}"));
+        let px = p.develop_full(&Settings::default()).unwrap().get_pixel(8, 8).0;
+        assert!(px.iter().all(|v| v.abs_diff(128) <= 2), "{ext}: {px:?}");
+    }
+}
+
+#[test]
 fn as_shot_white_balance_is_neutral_and_warmer_is_warmer() {
     let p = Photo::open(&png("wb.png", 8, 8, |_, _| [128; 3])).unwrap();
     let i = p.info();

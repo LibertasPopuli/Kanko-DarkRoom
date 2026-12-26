@@ -1,6 +1,7 @@
 # Kanko DarkRoom
 
-RAW fotoğraf düzenleyici. Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
+Fotoğraf düzenleyici. RAW (NEF, CR2, CR3, ARW, RAF, DNG…), JPEG, PNG, TIFF, WebP, BMP ve GIF açar.
+Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
 Şu an ilk prototip aşamasında.
 
 ## Yapı

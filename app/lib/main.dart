@@ -46,7 +46,7 @@ const _raw = [
   'cr2', 'cr3', 'crw', 'nef', 'nrw', 'arw', 'sr2', 'raf', 'dng', 'orf', //
   'rw2', 'pef', 'srw', 'x3f', '3fr', 'iiq', 'rwl', 'kdc', 'dcr', 'erf',
 ];
-const _standard = ['jpg', 'jpeg', 'png', 'tif', 'tiff'];
+const _standard = ['jpg', 'jpeg', 'png', 'tif', 'tiff', 'webp', 'bmp', 'gif'];
 
 class EditorPage extends StatefulWidget {
   const EditorPage({super.key, this.initial});
@@ -199,7 +199,9 @@ class _EditorPageState extends State<EditorPage> {
           ),
           Expanded(
             child: Text(
-              editor.photo == null ? 'Kanko DarkRoom' : p.basename(editor.photo!.path),
+              editor.photo == null
+                  ? 'Kanko DarkRoom'
+                  : p.basename(editor.photo!.path),
               overflow: TextOverflow.ellipsis,
             ),
           ),
