@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:negatif/crop.dart';
 import 'package:negatif/editor.dart';
 import 'package:negatif/engine.dart';
+import 'package:negatif/mask.dart';
 import 'package:negatif/presets.dart';
 import 'package:negatif/store.dart';
 
@@ -260,5 +261,83 @@ void main() {
     final c = PresetStore(dir);
     await c.load();
     expect(c.items, hasLength(1));
+  });
+
+  test(
+    'maske döndürülmüş ve kırpılmış fotoğrafta boyanan yere oturur',
+    () async {
+      await e.open((await grey(dir)).path);
+      e
+        ..rotate(clockwise: true)
+        ..flip()
+        ..setCrop(const ui.Rect.fromLTWH(0.1, 0.2, 0.8, 0.7))
+        ..endGesture();
+      final map = e.sourceMap;
+      const p = ui.Offset(7, 11);
+      expect((map.toOutput(map.toSource(p)) - p).distance, lessThan(1e-6));
+
+      e
+        ..masking = true
+        ..addMask('brush')
+        ..setBrush(size: 40, feather: 0)
+        ..beginStroke(const ui.Offset(10, 10))
+        ..extendStroke(const ui.Offset(10, 11))
+        ..extendStroke(const ui.Offset(10, 25))
+        ..endStroke();
+      const pozlama = Control('exposure', '', -5, 5, mask: true);
+      expect(e.shownMask, 0);
+      e
+        ..set(pozlama, -5)
+        ..endGesture();
+      expect(e.shownMask, null, reason: 'etki varken kırmızı örtü kalkar');
+      final s = e.outputSize;
+      final f = await e.photo!.render(
+        e.settings,
+        ViewSpec(ui.Offset.zero & s, s.width.round(), s.height.round()),
+      );
+      int at(int x, int y) => f.pixels[(y * s.width.round() + x) * 4];
+      expect(at(10, 20), lessThan(40));
+      expect(at(10, 10), lessThan(40));
+      expect(at(25, 20), closeTo(128, 2));
+      expect(at(10, 32), closeTo(128, 2));
+
+      // Bir darbe tek geri alma adımıdır.
+      e
+        ..undo()
+        ..undo();
+      expect(e.mask, {'kind': 'brush'});
+      e.undo();
+      expect(e.masks, isEmpty);
+      expect(e.maskIndex, null);
+      e
+        ..redo()
+        ..redo();
+      expect((e.mask!['strokes'] as List).length, 1);
+
+      // Maskeler kopyalanmaz, yapıştırınca kaybolmaz.
+      e.copySettings();
+      expect(e.withCopied({}).containsKey('masks'), false);
+      e.pasteSettings();
+      expect(e.masks.length, 1);
+    },
+  );
+
+  test('şekil maskelerinin tutamaçları çekilen yere gider', () async {
+    await e.open((await grey(dir)).path);
+    e
+      ..rotate(clockwise: true)
+      ..masking = true;
+    for (final kind in ['linear', 'radial']) {
+      e.addMask(kind);
+      for (var i = 0; i < 3; i++) {
+        final to = ui.Offset(12.0 + i * 5, 30.0 - i * 3);
+        e.changeMask(dragHandle(e.mask!, e.sourceMap, i, to));
+        final h = maskHandles(e.mask!, e.sourceMap)[i];
+        expect((h - to).distance, lessThan(1e-6), reason: '$kind $i');
+      }
+    }
+    expect(e.masks.length, 2);
+    e.removeMask(0);
+    expect(maskName(e.masks, 0), 'Daire 1');
   });
 }

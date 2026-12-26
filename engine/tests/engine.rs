@@ -26,6 +26,7 @@ fn whole(p: &Photo, s: &Settings, max: u32) -> View {
         out_width: (w as f64 * k).round() as u32,
         out_height: (h as f64 * k).round() as u32,
         uncropped: false,
+        show_mask: None,
     }
 }
 fn render(p: &Photo, s: &Settings, v: &View) -> image::RgbaImage {
@@ -164,7 +165,7 @@ fn straightening_has_no_empty_corners_and_turns_clockwise() {
         let img = p.develop_full(&s).unwrap();
         assert!(img.width() < 600 && img.pixels().all(|p| p.0[0] >= 199), "{angle}");
         // Kırpma ekranında ise tüm çerçeve ve boş köşeler görünür.
-        let v = View { x: 0.0, y: 0.0, width: 600.0, height: 400.0, out_width: 600, out_height: 400, uncropped: true };
+        let v = View { x: 0.0, y: 0.0, width: 600.0, height: 400.0, out_width: 600, out_height: 400, uncropped: true, show_mask: None };
         let full = render(&p, &s, &v);
         assert!(full.get_pixel(0, 0).0[0] == 0 || angle.abs() < 1.0);
         assert!(full.get_pixel(300, 200).0[0] >= 199);
@@ -182,7 +183,7 @@ fn zoomed_view_matches_export() {
     let p = Photo::open(&png("zoom.png", 1500, 1100, f)).unwrap();
     let s = set(|s| { s.crop = Some([0.1, 0.1, 0.8, 0.8]); s.exposure = 0.3 });
     let full = p.develop_full(&s).unwrap();
-    let v = View { x: 700.0, y: 500.0, width: 300.0, height: 200.0, out_width: 300, out_height: 200, uncropped: false };
+    let v = View { x: 700.0, y: 500.0, width: 300.0, height: 200.0, out_width: 300, out_height: 200, uncropped: false, show_mask: None };
     for (x, y, px) in render(&p, &s, &v).enumerate_pixels() {
         let want = full.get_pixel(x + 700, y + 500).0;
         assert!((0..3).all(|i| px.0[i].abs_diff(want[i]) <= 1), "%100 görünüm dışa aktarmayla aynı olmalı");
@@ -346,7 +347,7 @@ fn heavy_settings_have_no_seams_and_match_zoom() {
     });
     // 2048'deki parça sınırını tek parça olarak çizilen görünümle karşılaştır.
     let full = p.develop_full(&s).unwrap();
-    let v = View { x: 1950.0, y: 0.0, width: 200.0, height: 200.0, out_width: 200, out_height: 200, uncropped: false };
+    let v = View { x: 1950.0, y: 0.0, width: 200.0, height: 200.0, out_width: 200, out_height: 200, uncropped: false, show_mask: None };
     let zoom = render(&p, &s, &v);
     for (x, y, px) in zoom.enumerate_pixels() {
         let q = full.get_pixel(x + 1950, y).0;
@@ -373,6 +374,72 @@ fn exif_survives_export() {
     assert!(exif.windows(3).any(|w| w == b"D90"));
     // Pikseller zaten döndü; yön bir daha uygulanmamalı.
     assert_eq!(d.orientation().unwrap(), image::metadata::Orientation::NoTransforms);
+}
+
+#[test]
+fn masks_change_only_their_area() {
+    use negatif_engine::mask::{Kind, Mask, Stroke};
+    let p = Photo::open(&png("mask.png", 600, 400, |_, _| [100; 3])).unwrap();
+    let run = |m: Mask, f: fn(&mut Settings)| {
+        let mut s = set(f);
+        s.masks = vec![Mask::default(), m];
+        p.develop_full(&s).unwrap()
+    };
+    let g = |i: &image::RgbImage, x, y| i.get_pixel(x, y).0[1];
+    let same = |v: u8| v.abs_diff(100) <= 1;
+
+    // Üstten alta geçiş.
+    let linear = Mask { kind: Kind::Linear, a: [0.5, 0.25], b: [0.5, 0.75], exposure: 1.0, ..Default::default() };
+    let i = run(linear.clone(), |_| {});
+    assert!(g(&i, 300, 20) > 130 && same(g(&i, 300, 380)), "{} {}", g(&i, 300, 20), g(&i, 300, 380));
+    let mid = g(&i, 300, 200);
+    assert!(mid > 105 && mid < g(&i, 300, 20) - 5);
+    let i = run(Mask { invert: true, ..linear.clone() }, |_| {});
+    assert!(same(g(&i, 300, 20)) && g(&i, 300, 380) > 130);
+    let i = run(Mask { off: true, ..linear.clone() }, |_| {});
+    assert!(same(g(&i, 300, 20)));
+    // Fotoğraf döndürülünce maske içerikle birlikte döner.
+    let i = run(linear, |s| s.rotate = 1);
+    assert_eq!(i.dimensions(), (400, 600));
+    assert!(g(&i, 380, 300) > 130 && same(g(&i, 20, 300)));
+
+    // Yatay elips: x yarıçapı 120, y yarıçapı 60 piksel; 90° dönünce yer değiştirir.
+    let radial = Mask { kind: Kind::Radial, center: [0.5, 0.5], radius: [0.2, 0.1], feather: 10.0, exposure: -2.0, ..Default::default() };
+    let i = run(radial.clone(), |_| {});
+    assert!(g(&i, 300, 200) < 60 && g(&i, 390, 200) < 60 && same(g(&i, 300, 290)) && same(g(&i, 450, 200)));
+    let i = run(Mask { angle: 90.0, ..radial }, |_| {});
+    assert!(g(&i, 300, 290) < 60 && same(g(&i, 390, 200)));
+
+    // Fırça ve silgi.
+    let stroke = |points: Vec<f64>, erase| Stroke { radius: 0.05, feather: 20.0, flow: 100.0, erase, points };
+    let brush = Mask {
+        strokes: vec![stroke(vec![0.1, 0.5, 0.9, 0.5], false), stroke(vec![0.5, 0.5], true)],
+        exposure: 1.0,
+        ..Default::default()
+    };
+    let i = run(brush.clone(), |_| {});
+    assert!(g(&i, 120, 200) > 130 && same(g(&i, 300, 200)) && same(g(&i, 120, 300)));
+    // Yalnızca sarıya kaydırma; parlaklık yakın kalır.
+    let i = run(Mask { exposure: 0.0, temp: 80.0, ..brush }, |_| {});
+    let c = i.get_pixel(120, 200).0;
+    assert!(c[0] > c[2] + 15, "{c:?}");
+}
+
+#[test]
+fn mask_luminance_range_and_overlay() {
+    use negatif_engine::mask::{Kind, Mask};
+    let p = Photo::open(&png("lum.png", 600, 400, |x, _| if x < 300 { [60; 3] } else { [210; 3] })).unwrap();
+    let mut s = Settings::default();
+    // Her yeri kaplayan maske, yalnızca açık tonlar.
+    s.masks = vec![Mask { kind: Kind::Brush, invert: true, lum: Some([60.0, 100.0]), exposure: -1.0, ..Default::default() }];
+    let i = p.develop_full(&s).unwrap();
+    let (dark, light) = (i.get_pixel(50, 50).0[1], i.get_pixel(550, 50).0[1]);
+    assert!(dark.abs_diff(60) <= 1 && light < 180, "{dark} {light}");
+    let mut v = whole(&p, &s, 600);
+    v.show_mask = Some(0);
+    let o = render(&p, &s, &v);
+    let c = o.get_pixel(550, 50).0;
+    assert!(c[0] > c[1] + 60 && o.get_pixel(50, 50).0[0].abs_diff(60) <= 1, "{c:?}");
 }
 
 #[test]

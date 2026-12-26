@@ -146,6 +146,32 @@ impl Gpu {
         t.create_view(&Default::default())
     }
 
+    /// Maske başına bir katman (mask.rs).
+    pub fn brushes(&self, width: u32, height: u32, layers: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    pub fn write_brush(&self, t: &wgpu::Texture, layer: u32, data: &[[u8; 2]]) {
+        let mut to = t.as_image_copy();
+        to.origin.z = layer;
+        self.queue.write_texture(
+            to,
+            data.as_flattened(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.width() * 2), rows_per_image: None },
+            wgpu::Extent3d { width: t.width(), height: t.height(), depth_or_array_layers: 1 },
+        );
+    }
+
     fn write(&self, t: &wgpu::Texture, pixel: u32, data: &[u8]) {
         self.queue.write_texture(
             t.as_image_copy(),
@@ -230,18 +256,24 @@ impl Gpu {
         t: &Tile,
         s: &Target,
         guide: &wgpu::TextureView,
+        brushes: &wgpu::Texture,
         params: &Params,
         mut row: impl FnMut(usize, &[u8]),
     ) -> Result<(), String> {
         self.queue.write_buffer(&t.uniform, 0, bytemuck::bytes_of(params));
         let mut enc = self.device.create_command_encoder(&Default::default());
         let view = t.work[t.ready].create_view(&Default::default());
+        let brushes = brushes.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         let bind = self.bind(
             &self.develop,
             &[
                 (0, wgpu::BindingResource::TextureView(&view)),
                 (1, t.uniform.as_entire_binding()),
                 (2, wgpu::BindingResource::TextureView(guide)),
+                (3, wgpu::BindingResource::TextureView(&brushes)),
             ],
         );
         Self::draw(&mut enc, &self.develop, &bind, &s.texture);

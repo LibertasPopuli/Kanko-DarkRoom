@@ -7,6 +7,7 @@ pub mod ffi;
 pub mod geometry;
 mod gpu;
 mod guide;
+pub mod mask;
 mod noise;
 mod settings;
 pub mod thumb;
@@ -36,6 +37,7 @@ pub struct Photo {
     guide: wgpu::TextureView,
     guide_size: [f64; 2],
     haze: [f32; 3],
+    brushes: Mutex<Brushes>,
     view: Mutex<Slot>,
     histogram: Mutex<Slot>,
 }
@@ -44,6 +46,12 @@ struct Level {
     width: u32,
     height: u32,
     data: Vec<u16>,
+}
+
+/// Fırça darbelerinin GPU'daki hâli; yalnızca değişen maske yeniden çizilir.
+struct Brushes {
+    texture: wgpu::Texture,
+    layers: Vec<mask::Layer>,
 }
 
 /// Son kullanılan GPU kaynakları. Yalnızca ayar değişince yeniden yükleme yapılmaz.
@@ -79,6 +87,9 @@ pub struct View {
     /// Kırpma ekranı: kırpmayı yok say, tüm çerçeveyi göster.
     #[serde(default)]
     pub uncropped: bool,
+    /// Bu sıradaki maskenin kapladığı yeri kırmızı göster.
+    #[serde(default)]
+    pub show_mask: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -155,7 +166,8 @@ impl Photo {
         let g = guide::Guide::new(w, h, data, &settings::guide_luma(&src));
         let guide = gpu.guide(g.width, g.height, &g.data);
         let guide_size = [g.width as f64, g.height as f64];
-        Ok(Photo { path: path.to_owned(), src, levels, noise, guide, guide_size, haze: g.haze, view: Mutex::default(), histogram: Mutex::default() })
+        let brushes = Mutex::new(Brushes { texture: gpu.brushes(1, 1, 1), layers: Vec::new() });
+        Ok(Photo { path: path.to_owned(), src, levels, noise, guide, guide_size, haze: g.haze, brushes, view: Mutex::default(), histogram: Mutex::default() })
     }
 
     pub fn info(&self) -> Info {
@@ -206,6 +218,7 @@ impl Photo {
             out_width: (geo.width as f64 * k).ceil() as u32,
             out_height: (geo.height as f64 * k).ceil() as u32,
             uncropped: false,
+            show_mask: None,
         };
         let mut hist = [0u32; 768];
         self.draw(&self.histogram, settings, &geo, &whole, false, |_, row| {
@@ -216,6 +229,26 @@ impl Photo {
             }
         })?;
         Ok(hist)
+    }
+
+    /// Fırça katmanlarını ayarlara uydurur; dokuyu ve uzun kenarını döndürür.
+    fn brushes(&self, gpu: &gpu::Gpu, masks: &[mask::Mask]) -> (wgpu::Texture, u32) {
+        let mut b = self.brushes.lock().unwrap_or_else(|e| e.into_inner());
+        let need = masks.iter().take(mask::MAX).rposition(|m| !m.strokes.is_empty()).map_or(0, |i| i + 1);
+        if need > b.layers.len() {
+            b.layers.resize_with(need, || mask::Layer::new(self.src.width, self.src.height));
+            b.texture = gpu.brushes(b.layers[0].width, b.layers[0].height, need as u32);
+            for (i, l) in b.layers.iter().enumerate() {
+                gpu.write_brush(&b.texture, i as u32, &l.data);
+            }
+        }
+        let Brushes { texture, layers } = &mut *b;
+        for (i, (l, m)) in layers.iter_mut().zip(masks).enumerate() {
+            if l.update(&m.strokes) {
+                gpu.write_brush(texture, i as u32, &l.data);
+            }
+        }
+        (texture.clone(), texture.width().max(texture.height()))
     }
 
     fn draw(
@@ -293,7 +326,11 @@ impl Photo {
             // Vinyet kırpılmış kareye göredir; kırpma ekranında gösterilmez.
             params.hide_vignette();
         }
-        gpu.render(&tile.as_ref().unwrap().1, target.as_ref().unwrap(), &self.guide, &params, row)
+        let (brushes, brush_long) = self.brushes(gpu, &settings.masks);
+        let long = full[0].max(full[1]);
+        params.place[..3].copy_from_slice(&[f / long, f * origin[0] / long, f * origin[1] / long].map(|v| v as f32));
+        params.show = [view.show_mask.map_or(-1.0, |i| i as f32), brush_long as f32, 0.0, 0.0];
+        gpu.render(&tile.as_ref().unwrap().1, target.as_ref().unwrap(), &self.guide, &brushes, &params, row)
     }
 
     /// Görünüm için gereken kaynak bölgesi (örnekleme payıyla).
@@ -352,6 +389,7 @@ impl Photo {
                     out_width: tw,
                     out_height: th,
                     uncropped: false,
+                    show_mask: None,
                 };
                 self.draw(&slot, settings, &geo, &view, true, |y, row| {
                     let o = ((ty as usize + y) * w as usize + tx as usize) * 3;

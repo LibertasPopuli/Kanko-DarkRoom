@@ -1,6 +1,7 @@
 //! Düzenleme ayarları ve bunların GPU parametrelerine çevrilmesi.
 use crate::decode::Source;
 use crate::gpu::{Pass, Step};
+use crate::mask::{self, Kind, Mask};
 use crate::noise::{Noise, SCALES};
 use crate::{color, curve};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,7 @@ pub struct Settings {
     pub grade_lum: [f64; 4],
     pub grade_blend: Option<f64>,
     pub grade_balance: f64,
+    pub masks: Vec<Mask>,
     /// Renk bazlı ayarlar; sıra: kırmızı, turuncu, sarı, yeşil, turkuaz, mavi, mor, eflatun.
     pub hue: [f64; 8],
     pub sat: [f64; 8],
@@ -98,8 +100,25 @@ pub struct Params {
     grade: [[f32; 4]; 4],
     /// geçiş, denge
     blend: [f32; 4],
+    /// Doku pikseli -> maske konumu: ölçek, kayma x, y; maske sayısı.
+    pub place: [f32; 4],
+    /// Gösterilen maske (-1 yok), fırça katmanının uzun kenarı.
+    pub show: [f32; 4],
+    masks: [MaskParams; mask::MAX],
     hsl: [[f32; 4]; 8],
     curve: [[f32; 4]; curve::SIZE],
+}
+
+/// develop.wgsl'deki Mask.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MaskParams {
+    shape: [f32; 4],
+    geo: [f32; 4],
+    more: [f32; 4],
+    tone: [f32; 4],
+    look: [f32; 4],
+    gain: [f32; 4],
 }
 
 /// RAW'lar için başlangıç pozlaması (EV): kameralar üst bölgeyi korumak için
@@ -114,6 +133,18 @@ pub fn guide_luma(src: &Source) -> [f32; 3] {
     let m = color::mul(&color::SRGB_TO_WORK, &src.rgb_cam);
     let y = [0.2627, 0.6780, 0.0593];
     std::array::from_fn(|c| (0..3).map(|r| y[r] * m[r][c]).sum::<f64>() as f32)
+}
+
+/// Beyaz dengesini bir (Kelvin, ton) değerinden ötekine taşıyan kamera çarpanları.
+/// İki değer aynıysa sonuç tam 1'dir.
+fn white_gain(src: &Source, from: (f64, f64), to: (f64, f64)) -> [f64; 3] {
+    let neutral = |(t, k): (f64, f64)| {
+        let k = k.clamp(-210.0, 210.0);
+        color::apply(&src.cam_xyz, color::white_xyz(t.clamp(color::TEMP_MIN, color::TEMP_MAX), k))
+    };
+    let (a, b) = (neutral(from), neutral(to));
+    let r: [f64; 3] = std::array::from_fn(|i| a[i].max(1e-4) / b[i].max(1e-4));
+    r.map(|x| x / r[1])
 }
 
 /// Doygun HSV renginin OKLab'daki yönü.
@@ -141,6 +172,59 @@ pub fn as_shot(src: &Source) -> (f64, f64) {
 }
 
 impl Settings {
+    fn mask_params(&self, src: &Source, at: usize) -> MaskParams {
+        let Some(m) = self.masks.get(at) else { return bytemuck::Zeroable::zeroed() };
+        let n = |v: f64| (v / 100.0).clamp(-1.0, 1.0) as f32;
+        let long = src.width.max(src.height) as f64;
+        // 0..1 konumdan, uzun kenarı 1 olan düzleme.
+        let pos = |p: [f64; 2]| [(p[0] * src.width as f64 / long) as f32, (p[1] * src.height as f64 / long) as f32];
+        let geo = match m.kind {
+            Kind::Radial => {
+                let c = pos(m.center);
+                [c[0], c[1], m.radius[0].max(1e-4) as f32, m.radius[1].max(1e-4) as f32]
+            }
+            _ => {
+                let (a, b) = (pos(m.a), pos(m.b));
+                [a[0], a[1], b[0], b[1]]
+            }
+        };
+        let (sin, cos) = m.angle.to_radians().sin_cos();
+        let lum = m.lum.unwrap_or([0.0, 100.0]);
+        let mut gain = [1.0; 3];
+        if m.temp != 0.0 || m.tint != 0.0 {
+            // Genel beyaz dengesine göre kayma; mired ölçeğinde eşit adım eşit etkidir.
+            let (t0, k0) = as_shot(src);
+            let (t0, k0) = (self.temp.unwrap_or(t0), self.tint.unwrap_or(k0));
+            let mired = 1e6 / t0.clamp(color::TEMP_MIN, color::TEMP_MAX) - m.temp.clamp(-100.0, 100.0) * 0.8;
+            let t = (1e6 / mired.max(1.0)).clamp(color::TEMP_MIN, color::TEMP_MAX);
+            gain = white_gain(src, (t0, k0), (t, k0 + m.tint.clamp(-100.0, 100.0) * 0.6));
+        }
+        let on = !m.off;
+        let v = |x: f32| if on { x } else { 0.0 };
+        MaskParams {
+            shape: [
+                match m.kind {
+                    Kind::Brush => 0.0,
+                    Kind::Linear => 1.0,
+                    Kind::Radial => 2.0,
+                },
+                m.invert as u8 as f32,
+                n(m.feather).max(0.01),
+                m.lum.is_some() as u8 as f32,
+            ],
+            geo,
+            more: [cos as f32, sin as f32, n(lum[0]), n(lum[1])],
+            tone: [v(m.exposure.clamp(-5.0, 5.0) as f32), v(n(m.contrast)), v(n(m.highlights)), v(n(m.shadows))],
+            look: [
+                v(n(m.saturation)),
+                v(n(m.clarity)),
+                v(n(m.dehaze)),
+                if m.strokes.is_empty() { -1.0 } else { at as f32 },
+            ],
+            gain: if on { [gain[0] as f32, gain[1] as f32, gain[2] as f32, 0.0] } else { [1.0; 4] },
+        }
+    }
+
     /// Verilen küçültme düzeyindeki parça için komşuluk işlemleri. Ölçekler
     /// kaynak pikselidir; küçültülmüş düzeyde görünmeyecek ince ölçekler atlanır.
     pub fn detail(&self, src: &Source, noise: &[Noise; SCALES], level: usize) -> Vec<(Pass, Step)> {
@@ -193,14 +277,7 @@ impl Settings {
         let mut wb = [1.0; 3];
         if self.temp.is_some() || self.tint.is_some() {
             let (t0, k0) = as_shot(src);
-            // Hedefi çekim anına oranla: ayar çekim değerindeyken sonuç birebir aynı kalır.
-            let neutral = |t: f64, k: f64| {
-                color::apply(&src.cam_xyz, color::white_xyz(t.clamp(color::TEMP_MIN, color::TEMP_MAX), k))
-            };
-            let a = neutral(t0, k0);
-            let b = neutral(self.temp.unwrap_or(t0), self.tint.unwrap_or(k0).clamp(-150.0, 150.0));
-            let r: [f64; 3] = std::array::from_fn(|i| a[i].max(1e-4) / b[i].max(1e-4));
-            wb = r.map(|x| x / r[1]);
+            wb = white_gain(src, (t0, k0), (self.temp.unwrap_or(t0), self.tint.unwrap_or(k0)));
         }
         let ev = self.exposure.clamp(-10.0, 10.0) + if src.is_raw { RAW_BASE_EV } else { 0.0 };
         let g = src.gain * 2f64.powf(ev);
@@ -234,7 +311,10 @@ impl Settings {
                 has_hsl as u8 as f32,
                 has_curve as u8 as f32,
                 has_grade as u8 as f32,
-                ([self.highlights, self.shadows, self.clarity, self.dehaze].iter().any(|v| *v != 0.0)) as u8 as f32,
+                ([self.highlights, self.shadows, self.clarity, self.dehaze].iter().any(|v| *v != 0.0)
+                    || self.masks.iter().any(|m| {
+                        !m.off && [m.highlights, m.shadows, m.clarity, m.dehaze].iter().any(|v| *v != 0.0)
+                    })) as u8 as f32,
             ],
             map: [[0.0; 4]; 2],
             bounds: [0.0; 4],
@@ -249,13 +329,16 @@ impl Settings {
                 0.35 + 0.6 * half(self.vignette_mid),
             ],
             luma: [luma[0], luma[1], luma[2], 0.5 * half(self.vignette_feather)],
-            haze: [haze[0], haze[1], haze[2], 0.0],
+            haze: [haze[0], haze[1], haze[2], (src.gain * 2f64.powf(if src.is_raw { RAW_BASE_EV } else { 0.0 })) as f32],
             grade: std::array::from_fn(|i| {
                 let d = hue_direction(self.grade_hue[i]);
                 let s = n(self.grade_sat[i]).max(0.0) as f64 * 0.13;
                 [(d[0] * s) as f32, (d[1] * s) as f32, n(self.grade_lum[i]), 0.0]
             }),
             blend: [half(self.grade_blend), n(self.grade_balance), 0.0, 0.0],
+            place: [0.0, 0.0, 0.0, self.masks.len().min(mask::MAX) as f32],
+            show: [-1.0, 0.0, 0.0, 0.0],
+            masks: std::array::from_fn(|i| self.mask_params(src, i)),
             hsl: std::array::from_fn(|i| [n(self.hue[i]), n(self.sat[i]), n(self.lum[i]), 0.0]),
             curve: std::array::from_fn(|i| {
                 let v = |c: usize| curve::eval(&rgb[c], all[i]);

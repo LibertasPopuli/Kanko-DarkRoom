@@ -12,6 +12,7 @@ Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
   - `src/noise.rs`, `src/guide.rs`: gürültü ölçümü ve yerel ışık haritası (gölge/ışık, berraklık, pus)
   - `src/exif.rs`: çekim bilgilerinin JPEG'e taşınması
   - `src/thumb.rs`: galeri için küçük resimler
+  - `src/mask.rs`: bölgesel düzenleme maskeleri ve fırça
   - `src/color.rs`: Kelvin/ton modeli
   - `src/geometry.rs`, `src/curve.rs`: kırpma/döndürme ve ton eğrisi
   - `src/ffi.rs`: uygulamanın çağırdığı C arayüzü

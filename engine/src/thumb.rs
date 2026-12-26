@@ -34,6 +34,7 @@ impl Photo {
             out_width: px(w),
             out_height: px(h),
             uncropped: false,
+            show_mask: None,
         };
         let mut buf = vec![0; (view.out_width * view.out_height * 4) as usize];
         self.render(settings, &view, &mut buf)?;

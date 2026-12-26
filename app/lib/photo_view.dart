@@ -1,11 +1,13 @@
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'crop.dart';
 import 'editor.dart';
 import 'engine.dart';
+import 'mask.dart';
 
 /// Fotoğrafı gösterir; yakınlaştırma, gezinme ve kırpma çerçevesi.
 ///
@@ -88,6 +90,59 @@ class _PhotoViewState extends State<PhotoView> {
 
   void _toggle(Offset at) => _zoomAt(at, _zoom == null ? 1.0 : 0);
 
+  void _pan(Offset delta) {
+    if (editor.cropping) return;
+    final move = delta * _dpr / _scale;
+    setState(
+      () => _center = _clamp(
+        _clamp(_center, _scale) -
+            Offset(move.dx / _size.width, move.dy / _size.height),
+        _scale,
+      ),
+    );
+  }
+
+  // ---- Maske ----
+
+  bool get _brushing =>
+      editor.masking && editor.mask != null && editor.tool != MaskTool.shape;
+  final _cursor = ValueNotifier<Offset?>(null);
+
+  /// Tutulan tutamaç ve tutulan noktanın ona uzaklığı (çıktı pikseli).
+  (int, Offset)? _handle;
+  bool _painting = false;
+
+  /// Basılan yer; sürükleme ancak biraz ilerleyince başlamış sayılır.
+  Offset _down = Offset.zero;
+
+  Offset _toOutput(Offset p) =>
+      (p * _dpr - _origin(_scale, _clamp(_center, _scale))) / _scale;
+  Offset _toScreen(Offset p) =>
+      (p * _scale + _origin(_scale, _clamp(_center, _scale))) / _dpr;
+
+  (int, Offset)? _hit(Offset at) {
+    final m = editor.mask;
+    if (!editor.masking || _brushing || editor.showOriginal || m == null) {
+      return null;
+    }
+    (int, Offset)? best;
+    var near = 24.0;
+    for (final (i, h) in maskHandles(m, editor.sourceMap).indexed) {
+      final d = (_toScreen(h) - at).distance;
+      if (d < near) {
+        near = d;
+        best = (i, h - _toOutput(at));
+      }
+    }
+    return best;
+  }
+
+  @override
+  void dispose() {
+    _cursor.dispose();
+    super.dispose();
+  }
+
   double _startScale = 1;
   Offset _tap = Offset.zero;
 
@@ -106,31 +161,74 @@ class _PhotoViewState extends State<PhotoView> {
 
       final view = GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onDoubleTapDown: (d) => _tap = d.localPosition,
-        onDoubleTap: () => _toggle(_tap),
-        onScaleStart: (_) => _startScale = _scale,
+        dragStartBehavior: DragStartBehavior.down,
+        // Boyarken art arda tıklamalar da darbedir.
+        onDoubleTapDown: _brushing ? null : (d) => _tap = d.localPosition,
+        onDoubleTap: _brushing ? null : () => _toggle(_tap),
+        onTapUp: _brushing
+            ? (d) {
+                editor
+                  ..beginStroke(_toOutput(d.localPosition))
+                  ..endStroke();
+              }
+            : null,
+        onScaleStart: (d) {
+          _startScale = _scale;
+          if (d.pointerCount > 1) return;
+          _handle = _hit(_down);
+          if (_brushing) {
+            _painting = true;
+            editor
+              ..beginStroke(_toOutput(_down))
+              ..extendStroke(_toOutput(d.localFocalPoint));
+          }
+        },
+        onScaleEnd: (_) {
+          if (_painting) {
+            editor.endStroke();
+          } else if (_handle != null) {
+            editor.endGesture();
+          }
+          _painting = false;
+          _handle = null;
+        },
         onScaleUpdate: (d) {
           if (editor.cropping) return;
+          if (_painting) {
+            _cursor.value = d.localFocalPoint;
+            return editor.extendStroke(_toOutput(d.localFocalPoint));
+          }
+          if ((_handle, editor.mask) case ((final i, final grab), final m?)) {
+            final to = _toOutput(d.localFocalPoint) + grab;
+            return editor.changeMask(
+              dragHandle(m, editor.sourceMap, i, to),
+              gesture: 'handle$i',
+            );
+          }
           if (d.scale != 1) {
             _zoomAt(d.localFocalPoint, _startScale * d.scale);
           }
-          final move = d.focalPointDelta * _dpr / _scale;
-          setState(
-            () => _center = _clamp(
-              _clamp(_center, _scale) -
-                  Offset(move.dx / _size.width, move.dy / _size.height),
-              _scale,
-            ),
-          );
+          _pan(d.focalPointDelta);
         },
         child: Listener(
           onPointerSignal: (e) {
             if (e is PointerScrollEvent) {
+              if (_brushing && HardwareKeyboard.instance.isShiftPressed) {
+                final by = e.scrollDelta.dx + e.scrollDelta.dy;
+                editor.setBrush(size: editor.brushSize - by / 25);
+                return;
+              }
               _zoomAt(
                 e.localPosition,
                 _scale * math.exp(-e.scrollDelta.dy / 400),
               );
             }
+          },
+          // Boyarken de sağ veya orta düğmeyle gezilebilsin.
+          onPointerDown: (e) => _down = e.localPosition,
+          onPointerMove: (e) {
+            const pan = kSecondaryMouseButton | kMiddleMouseButton;
+            if (e.buttons & pan != 0) _pan(e.localDelta);
           },
           child: CustomPaint(
             size: Size.infinite,
@@ -141,7 +239,39 @@ class _PhotoViewState extends State<PhotoView> {
       return Stack(
         fit: StackFit.expand,
         children: [
-          ClipRect(child: view),
+          ClipRect(
+            child: MouseRegion(
+              cursor: _brushing ? SystemMouseCursors.none : MouseCursor.defer,
+              onHover: (e) => _cursor.value = e.localPosition,
+              onExit: (_) => _cursor.value = null,
+              child: view,
+            ),
+          ),
+          if (editor.masking && !editor.showOriginal)
+            if (editor.mask case final m?)
+              IgnorePointer(
+                child: ClipRect(
+                  child: CustomPaint(
+                    painter: MaskPainter(
+                      m,
+                      editor.sourceMap,
+                      _toScreen,
+                      !_brushing,
+                    ),
+                    foregroundPainter: _brushing
+                        ? BrushCursor(
+                            _cursor,
+                            editor.brushRadius *
+                                editor.sourceMap.long /
+                                editor.sourceMap.scale *
+                                scale /
+                                _dpr,
+                            erase: editor.tool == MaskTool.erase,
+                          )
+                        : null,
+                  ),
+                ),
+              ),
           if (editor.cropping)
             CropOverlay(
               editor: editor,
@@ -182,6 +312,7 @@ class _PhotoViewState extends State<PhotoView> {
         math.max((seen.width * k).round(), 1),
         math.max((seen.height * k).round(), 1),
         uncropped: editor.cropping,
+        showMask: editor.shownMask,
       ),
     );
   }

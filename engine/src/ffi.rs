@@ -141,6 +141,21 @@ pub unsafe extern "C" fn ng_fit_crop(width: f64, height: f64, angle: f64, rect: 
     *r = geometry::fit(width, height, angle, *r);
 }
 
+/// Çıktının boyutu ve çıktı pikseli -> kaynak pikseli dönüşümü.
+/// # Safety
+/// `json` geçerli, `out` 8 adet f64 olmalı: genişlik, yükseklik, a, b, tx, c, d, ty.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_geometry(width: u32, height: u32, json: *const c_char, out: *mut f64) -> bool {
+    guard(|| {
+        let g = geometry::Geometry::new(width, height, &unsafe { settings(json)? }, false);
+        let [a, b] = g.map;
+        let v = [g.width as f64, g.height as f64, a[0], a[1], a[2], b[0], b[1], b[2]];
+        unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len()) };
+        Ok(())
+    })
+    .is_some()
+}
+
 /// Ton eğrisini arayüzde çizmek için örnekler.
 /// # Safety
 /// `points` 2*n adet f64, `out` 256 adet f32 olmalı.

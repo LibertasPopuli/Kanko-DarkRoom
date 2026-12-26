@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'editor.dart';
 import 'engine.dart';
+import 'mask.dart';
 import 'presets.dart';
 
 /// Düzenleme araçları.
@@ -209,14 +210,63 @@ class ControlSlider extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = control;
     final v = editor.valueOf(c);
-    // Sıcaklıkta eşit adım eşit renk değişimi versin diye logaritmik ölçek.
-    final log = c.key == temp.key;
+    final enabled = editor.busy == null && !editor.showOriginal;
+    return ValueSlider(
+      label: c.label,
+      swatch: swatch,
+      value: v,
+      min: c.min,
+      max: c.max,
+      digits: c.digits,
+      // Sıcaklıkta eşit adım eşit renk değişimi versin.
+      log: c.key == temp.key && !c.mask,
+      unit: c.mask
+          ? ''
+          : c.key == temp.key
+          ? ' K'
+          : c.key == angle.key
+          ? '°'
+          : '',
+      onReset: () => editor.reset(c),
+      onChanged: enabled ? (x) => editor.set(c, x) : null,
+      onChangeEnd: editor.endGesture,
+    );
+  }
+}
+
+/// Adı ve değeri üstünde yazan kaydırıcı.
+class ValueSlider extends StatelessWidget {
+  const ValueSlider({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.min,
+    required this.max,
+    this.digits = 0,
+    this.unit = '',
+    this.log = false,
+    this.swatch,
+    this.onReset,
+    required this.onChanged,
+    this.onChangeEnd,
+  });
+  final String label, unit;
+  final double value, min, max;
+  final int digits;
+
+  /// Logaritmik ölçek.
+  final bool log;
+  final Color? swatch;
+  final VoidCallback? onReset, onChangeEnd;
+  final ValueChanged<double>? onChanged;
+
+  @override
+  Widget build(BuildContext context) {
     double enc(double x) => log ? math.log(x) : x;
     double dec(double x) => log ? math.exp(x) : x;
-    final enabled = editor.busy == null && !editor.showOriginal;
     return GestureDetector(
       // Çift tıklama varsayılana döndürür.
-      onDoubleTap: enabled ? () => editor.reset(c) : null,
+      onDoubleTap: onChanged == null ? null : onReset,
       child: Column(
         children: [
           Row(
@@ -231,25 +281,21 @@ class ControlSlider extends StatelessWidget {
                     shape: BoxShape.circle,
                   ),
                 ),
-              Expanded(child: Text(c.label)),
+              Expanded(child: Text(label)),
               Text(
-                '${v > 0 && c.min < 0 ? '+' : ''}${v.toStringAsFixed(c.digits)}'
-                '${log
-                    ? ' K'
-                    : c.key == angle.key
-                    ? '°'
-                    : ''}',
+                '${value > 0 && min < 0 ? '+' : ''}'
+                '${value.toStringAsFixed(digits)}$unit',
               ),
             ],
           ),
           Slider(
             padding: const EdgeInsets.symmetric(vertical: 8),
-            min: enc(c.min),
-            max: enc(c.max),
-            value: enc(v.clamp(c.min, c.max)),
-            semanticFormatterCallback: (x) => dec(x).toStringAsFixed(c.digits),
-            onChanged: enabled ? (x) => editor.set(c, dec(x)) : null,
-            onChangeEnd: (_) => editor.endGesture(),
+            min: enc(min),
+            max: enc(max),
+            value: enc(value.clamp(min, max)),
+            semanticFormatterCallback: (x) => dec(x).toStringAsFixed(digits),
+            onChanged: onChanged == null ? null : (x) => onChanged!(dec(x)),
+            onChangeEnd: (_) => onChangeEnd?.call(),
           ),
         ],
       ),
@@ -865,6 +911,182 @@ class CropPanel extends StatelessWidget {
       ],
     );
   }
+}
+
+/// Maske ekranının araçları.
+class MaskPanel extends StatelessWidget {
+  const MaskPanel({super.key, required this.editor});
+  final Editor editor;
+
+  @override
+  Widget build(BuildContext context) {
+    final masks = editor.masks, selected = editor.maskIndex, m = editor.mask;
+    final brush = m?['kind'] == 'brush';
+    final lum = m?['lum'] as List?;
+    double v(int i) => (lum![i] as num).toDouble();
+    return ListView(
+      key: const PageStorageKey('maskeler'),
+      padding: const EdgeInsets.all(16),
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Maskeler',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ),
+            FilledButton(
+              onPressed: () => editor.masking = false,
+              child: const Text('Bitti'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final (kind, name, icon) in maskKinds)
+              ActionChip(
+                avatar: Icon(icon, size: 18),
+                label: Text(name),
+                tooltip: '$name maskesi ekle',
+                onPressed: masks.length < Editor.maxMasks
+                    ? () => editor.addMask(kind)
+                    : null,
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (masks.isEmpty)
+          Text(
+            'Fotoğrafın yalnızca bir bölümünü düzenlemek için maske ekle.\n\n'
+            'Geçiş: gökyüzü gibi bir kenardan başlayan alanlar.\n'
+            'Daire: yüz, çiçek gibi tek bir nesne.\n'
+            'Fırça: istediğin yeri elle boya.',
+            style: _small(context),
+          ),
+        for (final (i, x) in masks.indexed)
+          ListTile(
+            dense: true,
+            contentPadding: const EdgeInsets.only(left: 8),
+            selected: i == selected,
+            selectedTileColor: Colors.white10,
+            leading: Icon(
+              maskKinds.firstWhere((k) => k.$1 == x['kind']).$3,
+              size: 20,
+            ),
+            title: Text(maskName(masks, i)),
+            onTap: () => editor.selectMask(i),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: x['off'] == true ? 'Aç' : 'Geçici olarak kapat',
+                  iconSize: 18,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () =>
+                      editor.changeMask({'off': x['off'] != true}, at: i),
+                  icon: Icon(
+                    x['off'] == true
+                        ? Icons.visibility_off_outlined
+                        : Icons.visibility_outlined,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Maskeyi sil',
+                  iconSize: 18,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => editor.removeMask(i),
+                  icon: const Icon(Icons.delete_outline),
+                ),
+              ],
+            ),
+          ),
+        if (m != null) ...[
+          const SizedBox(height: 12),
+          _Tabs(
+            names: [if (!brush) 'Taşı', 'Boya', 'Sil'],
+            selected: editor.tool.index - (brush ? 1 : 0),
+            onChanged: (i) =>
+                editor.tool = MaskTool.values[i + (brush ? 1 : 0)],
+          ),
+          if (editor.tool == MaskTool.shape) ...[
+            if (m['kind'] == 'radial')
+              ControlSlider(editor: editor, control: maskFeather),
+          ] else ...[
+            ValueSlider(
+              label: 'Fırça boyu',
+              value: editor.brushSize,
+              min: 1,
+              max: 100,
+              onChanged: (x) => editor.setBrush(size: x),
+            ),
+            ValueSlider(
+              label: 'Fırça yumuşaklığı',
+              value: editor.brushFeather,
+              min: 0,
+              max: 100,
+              onChanged: (x) => editor.setBrush(feather: x),
+            ),
+            ValueSlider(
+              label: 'Fırça gücü',
+              value: editor.brushFlow,
+              min: 1,
+              max: 100,
+              onChanged: (x) => editor.setBrush(flow: x),
+            ),
+          ],
+          _toggle(
+            'Maskeyi kırmızı göster',
+            editor.overlay,
+            (x) => editor.overlay = x,
+          ),
+          _toggle(
+            'Ters çevir',
+            m['invert'] == true,
+            (x) => editor.changeMask({'invert': x}),
+          ),
+          _toggle(
+            'Yalnızca belirli parlaklık',
+            lum != null,
+            (x) => editor.changeMask({
+              'lum': x ? const [50.0, 100.0] : null,
+            }),
+          ),
+          if (lum != null) ...[
+            Text(
+              v(0) <= 0
+                  ? '%${v(1).round()} parlaklığa kadar'
+                  : '%${v(0).round()} – %${v(1).round()} parlaklık arası',
+              style: _small(context),
+            ),
+            RangeSlider(
+              values: RangeValues(v(0), v(1)),
+              max: 100,
+              onChanged: (r) => editor.changeMask({
+                'lum': [r.start, r.end],
+              }, gesture: 'lum'),
+              onChangeEnd: (_) => editor.endGesture(),
+            ),
+          ],
+          const Divider(height: 24),
+          for (final c in maskControls)
+            ControlSlider(editor: editor, control: c),
+        ],
+      ],
+    );
+  }
+
+  Widget _toggle(String label, bool value, ValueChanged<bool> onChanged) =>
+      SwitchListTile(
+        dense: true,
+        contentPadding: EdgeInsets.zero,
+        title: Text(label, style: const TextStyle(fontSize: 14)),
+        value: value,
+        onChanged: onChanged,
+      );
 }
 
 class HistogramPainter extends CustomPainter {

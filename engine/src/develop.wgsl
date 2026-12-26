@@ -1,4 +1,12 @@
 // Negatif "banyo" shader'ı. Girdi: detail.wgsl çıktısı, karekök ölçeğinde kamera RGB'si.
+struct Mask {
+    shape: vec4f,  // tür (0 fırça, 1 doğrusal, 2 dairesel), ters mi, yumuşaklık, parlaklık aralığı var mı
+    geo: vec4f,    // doğrusal: a, b; dairesel: merkez, yarıçap
+    more: vec4f,   // dairesel: cos, sin; parlaklık aralığı: alt, üst
+    tone: vec4f,   // pozlama, kontrast, açık bölgeler, gölgeler
+    look: vec4f,   // doygunluk, berraklık, pus, fırça katmanı (-1 yok)
+    gain: vec4f,   // beyaz dengesi çarpanları (kamera uzayı)
+}
 struct Params {
     m0: vec4f, m1: vec4f, m2: vec4f,
     tone: vec4f,   // contrast, highlights, shadows, base_curve
@@ -14,12 +22,16 @@ struct Params {
     haze: vec4f,
     grade: array<vec4f, 4>, // gölge, orta, ışık, genel: OKLab a, b, parlaklık
     blend: vec4f,  // geçiş genişliği, denge
+    place: vec4f,  // doku pikseli -> maske konumu (uzun kenar = 1): ölçek, kayma x, y; maske sayısı
+    show: vec4f,   // gösterilen maske (-1 yok), fırça katmanının uzun kenarı
+    masks: array<Mask, 8>,
     hsl: array<vec4f, 8>,
     curve: array<vec4f, 256>,
 }
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> p: Params;
 @group(0) @binding(2) var guide: texture_2d<f32>;
+@group(0) @binding(3) var brush: texture_2d_array<f32>;
 
 const LUMA = vec3f(0.2627, 0.6780, 0.0593); // Rec.2020
 const GREY = 0.18;
@@ -98,6 +110,44 @@ fn bicubic(s: vec2f) -> vec3f {
         }
     }
     return clamp(sum, vec3f(0.0), vec3f(1.0));
+}
+
+fn brush_at(q: vec2f, layer: i32) -> vec2f {
+    let g = q * p.show.y - 0.5;
+    let hi = vec2i(textureDimensions(brush)) - 1;
+    let b = floor(g);
+    let f = g - b;
+    let i = vec2i(b);
+    let z = vec2i(0);
+    return mix(
+        mix(textureLoad(brush, clamp(i, z, hi), layer, 0).rg, textureLoad(brush, clamp(i + vec2i(1, 0), z, hi), layer, 0).rg, f.x),
+        mix(textureLoad(brush, clamp(i + vec2i(0, 1), z, hi), layer, 0).rg, textureLoad(brush, clamp(i + vec2i(1, 1), z, hi), layer, 0).rg, f.x),
+        f.y,
+    );
+}
+
+// Maskenin q noktasındaki etkisi, 0..1. light: pikselin algısal parlaklığı.
+fn mask_at(n: i32, q: vec2f, light: f32) -> f32 {
+    let k = p.masks[n];
+    var m = 0.0;
+    if (k.shape.x == 1.0) {
+        let d = k.geo.zw - k.geo.xy;
+        m = 1.0 - smoothstep(0.0, 1.0, dot(q - k.geo.xy, d) / max(dot(d, d), 1e-9));
+    } else if (k.shape.x == 2.0) {
+        let d = q - k.geo.xy;
+        let e = vec2f(d.x * k.more.x + d.y * k.more.y, d.y * k.more.x - d.x * k.more.y) / k.geo.zw;
+        m = 1.0 - smoothstep(1.0 - k.shape.z, 1.0, length(e));
+    }
+    let layer = i32(k.look.w);
+    if (layer >= 0) {
+        let b = brush_at(q, layer);
+        m = m * b.x + b.y;
+    }
+    if (k.shape.y > 0.5) { m = 1.0 - m; }
+    if (k.shape.w > 0.5) {
+        m *= smoothstep(k.more.z - 0.08, k.more.z, light + 1e-4) * (1.0 - smoothstep(k.more.w, k.more.w + 0.08, light - 1e-4));
+    }
+    return clamp(m, 0.0, 1.0);
 }
 
 // OKLab: renk tonu, doygunluk ve parlaklığı algıya uygun ayırır.
@@ -210,6 +260,27 @@ fn apply_curve(v: vec3f) -> vec3f {
     var cam: vec3f;
     if (p.mx.w > 0.5) { cam = bicubic(s); } else { cam = bilinear(s); }
     let l0 = log2(max(dot(p.luma.xyz, cam), 1e-5));
+    // Genel ayarların üzerine bu noktadaki maskelerinki eklenir.
+    var tone = p.tone.xyz;
+    var look = vec3f(p.range.z, p.local.x, p.local.y); // doygunluk, berraklık, pus
+    var ev_mask = 0.0;
+    var shown = 0.0;
+    if (p.place.w > 0.0) {
+        let q = s * p.place.x + p.place.yz;
+        let light = pow(clamp(exp2(l0) * p.haze.w, 0.0, 1.0), 1.0 / 2.2);
+        var wb = vec3f(1.0);
+        for (var n = 0; n < i32(p.place.w); n++) {
+            let m = mask_at(n, q, light);
+            if (n == i32(p.show.x)) { shown = m; }
+            ev_mask += p.masks[n].tone.x * m;
+            tone += p.masks[n].tone.yzw * m;
+            look += p.masks[n].look.xyz * m;
+            wb *= mix(vec3f(1.0), p.masks[n].gain.xyz, m);
+        }
+        tone = clamp(tone, vec3f(-1.0), vec3f(1.0));
+        look = clamp(look, vec3f(-1.0), vec3f(1.0));
+        cam *= wb;
+    }
     var over = 0.0; // pikselin çevresinden kaç EV parlak olduğu
     if (p.flags.w > 0.5) {
         let g = guide_at(s);
@@ -217,7 +288,7 @@ fn apply_curve(v: vec3f) -> vec3f {
         let ratio = cam / p.haze.rgb;
         // Pikselin kendisinden fazlası pus olamaz; yoksa koyu bölgeler siyaha ezilir.
         let veil = clamp(g.z * l0 + g.w, 0.0, 0.7 * min(ratio.r, min(ratio.g, ratio.b)));
-        let k = p.local.y;
+        let k = look.z;
         if (k > 0.0) {
             let t = max(1.0 - k * veil, 0.15);
             cam = max((cam - p.haze.rgb) / t + p.haze.rgb, vec3f(0.0));
@@ -225,7 +296,7 @@ fn apply_curve(v: vec3f) -> vec3f {
             cam = mix(cam, p.haze.rgb, -k * (0.15 + 0.5 * veil));
         }
     }
-    var c = vec3f(dot(p.m0.xyz, cam), dot(p.m1.xyz, cam), dot(p.m2.xyz, cam));
+    var c = vec3f(dot(p.m0.xyz, cam), dot(p.m1.xyz, cam), dot(p.m2.xyz, cam)) * exp2(ev_mask);
 
     // Açık/koyu bölgeler: çevrenin parlaklığına bağlı pozlama. Komşu piksellerin
     // hepsi aynı oranda değiştiği için yerel kontrast ve detay korunur.
@@ -233,10 +304,10 @@ fn apply_curve(v: vec3f) -> vec3f {
     let ev = log2(y / GREY) - over;
     let hi = smoothstep(-1.0, 2.5, ev);
     let sh = 1.0 - smoothstep(-5.0, 0.5, ev);
-    var gain = p.tone.y * 1.5 * hi + p.tone.z * 2.0 * sh;
+    var gain = tone.y * 1.5 * hi + tone.z * 2.0 * sh;
     // Clarity: orta tonlarda yerel kontrast.
     let midtone = smoothstep(-7.0, -3.0, ev) * (1.0 - smoothstep(1.0, 3.0, ev));
-    gain += p.local.x * 1.15 * midtone * over / (1.0 + 0.6 * abs(over));
+    gain += look.y * 1.15 * midtone * over / (1.0 + 0.6 * abs(over));
     // Vinyet, kırpılmış karenin kenarlarına göre.
     let out = pos.xy * p.view.xy + p.view.zw;
     if (p.local.z != 0.0) {
@@ -252,14 +323,14 @@ fn apply_curve(v: vec3f) -> vec3f {
     let mx = max(c.r, max(c.g, c.b));
     let mn = min(c.r, min(c.g, c.b));
     let sat = clamp((mx - mn) / max(mx, 1e-6), 0.0, 1.0);
-    c = max(vec3f(l) + (c - l) * (1.0 + p.range.z) * (1.0 + p.range.w * (1.0 - sat)), vec3f(0.0));
+    c = max(vec3f(l) + (c - l) * (1.0 + look.x) * (1.0 + p.range.w * (1.0 - sat)), vec3f(0.0));
 
     if (p.tone.w > 0.5) { c = base_curve(c); }
 
     // Algısal ölçekte uç noktalar ve kontrast. Ayarlar sıfırsa birebir geçiş.
     var v = pow(clamp(c, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
     v = clamp((v - p.range.x) / (p.range.y - p.range.x), vec3f(0.0), vec3f(1.0));
-    v = mix(v, v * v * (3.0 - 2.0 * v), p.tone.x * 0.8);
+    v = mix(v, v * v * (3.0 - 2.0 * v), tone.x * 0.8);
     if (p.flags.y > 0.5) { v = apply_curve(v); }
     if (p.size.w > 0.0) {
         // Uzaktan bakınca taneler birbirine karışır; küçültülmüş görünümde azalt.
@@ -277,5 +348,7 @@ fn apply_curve(v: vec3f) -> vec3f {
     );
     if (p.flags.x > 0.5) { rgb = apply_hsl(rgb); }
     if (p.flags.z > 0.5) { rgb = apply_grade(rgb); }
-    return vec4f(srgb_encode(clamp(rgb, vec3f(0.0), vec3f(1.0))), 1.0);
+    var o8 = srgb_encode(clamp(rgb, vec3f(0.0), vec3f(1.0)));
+    o8 = mix(o8, vec3f(0.95, 0.15, 0.12), shown * 0.55);
+    return vec4f(o8, 1.0);
 }

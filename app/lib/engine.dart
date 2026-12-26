@@ -9,7 +9,7 @@ import 'dart:ffi' as ffi show Size;
 import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
-import 'dart:ui' show Rect, Size;
+import 'dart:ui' show Offset, Rect, Size;
 
 import 'package:ffi/ffi.dart';
 
@@ -59,6 +59,11 @@ external void _fitCrop(double w, double h, double angle, Pointer<Double> rect);
   symbol: 'ng_curve',
 )
 external void _curve(Pointer<Double> points, int n, Pointer<Float> out);
+
+@Native<Bool Function(Uint32, Uint32, Pointer<Utf8>, Pointer<Double>)>(
+  symbol: 'ng_geometry',
+)
+external bool _geometry(int w, int h, Pointer<Utf8> json, Pointer<Double> out);
 
 @Native<Bool Function(Pointer<Utf8>, Pointer<Utf8>)>(symbol: 'ng_thumbnail')
 external bool _thumbnail(Pointer<Utf8> path, Pointer<Utf8> out);
@@ -138,12 +143,21 @@ typedef Settings = Map<String, Object>;
 
 /// Çıktının hangi bölgesinin ([rect], çıktı pikseli) hangi boyutta çizileceği.
 class ViewSpec {
-  const ViewSpec(this.rect, this.width, this.height, {this.uncropped = false});
+  const ViewSpec(
+    this.rect,
+    this.width,
+    this.height, {
+    this.uncropped = false,
+    this.showMask,
+  });
   final Rect rect;
   final int width, height;
 
   /// Kırpma ekranı: tüm çerçeveyi göster.
   final bool uncropped;
+
+  /// Kapladığı yer kırmızı gösterilecek maske.
+  final int? showMask;
 
   Map<String, Object> toJson() => {
     'x': rect.left,
@@ -153,6 +167,7 @@ class ViewSpec {
     'outWidth': width,
     'outHeight': height,
     'uncropped': uncropped,
+    'showMask': ?showMask,
   };
 
   @override
@@ -161,9 +176,10 @@ class ViewSpec {
       other.rect == rect &&
       other.width == width &&
       other.height == height &&
-      other.uncropped == uncropped;
+      other.uncropped == uncropped &&
+      other.showMask == showMask;
   @override
-  int get hashCode => Object.hash(rect, width, height, uncropped);
+  int get hashCode => Object.hash(rect, width, height, uncropped, showMask);
 }
 
 /// Kırpmayı (0..1) ufuk açısı uygulanmış çerçevenin içine sığdırır.
@@ -173,6 +189,40 @@ Rect fitCrop(Size frame, double angle, Rect r) => using((a) {
   _fitCrop(frame.width, frame.height, angle, p);
   return Rect.fromLTWH(p[0], p[1], p[2], p[3]);
 });
+
+/// Kırpılmış/döndürülmüş çıktıdaki konumların kaynak fotoğraftaki yeri.
+class SourceMap {
+  SourceMap(this.width, this.height, Settings geometry) {
+    using((a) {
+      final p = a<Double>(8);
+      final json = jsonEncode(geometry).toNativeUtf8(allocator: a);
+      if (!_geometry(width, height, json, p)) _fail();
+      _m = List.of(p.asTypedList(8).skip(2));
+    });
+  }
+  final int width, height;
+  late final List<double> _m;
+
+  double get long => math.max(width, height).toDouble();
+
+  /// Bir çıktı pikselinin kaç kaynak pikseli ettiği.
+  double get scale => math.sqrt(_m[0] * _m[0] + _m[3] * _m[3]);
+
+  /// Çıktının x ekseninin kaynaktaki yönü, derece.
+  double get turn => math.atan2(_m[3], _m[0]) * 180 / math.pi;
+
+  /// Çıktı pikseli -> kaynakta 0..1.
+  Offset toSource(Offset p) => Offset(
+    (_m[0] * p.dx + _m[1] * p.dy + _m[2]) / width,
+    (_m[3] * p.dx + _m[4] * p.dy + _m[5]) / height,
+  );
+
+  Offset toOutput(Offset q) {
+    final x = q.dx * width - _m[2], y = q.dy * height - _m[5];
+    final det = _m[0] * _m[4] - _m[1] * _m[3];
+    return Offset((_m[4] * x - _m[1] * y) / det, (_m[0] * y - _m[3] * x) / det);
+  }
+}
 
 /// Ton eğrisinin 256 örneği (0..1).
 Float32List sampleCurve(List<List<double>> points) => using((a) {

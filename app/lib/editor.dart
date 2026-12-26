@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 
 import 'crop.dart';
 import 'engine.dart';
+import 'mask.dart';
 import 'store.dart';
 
 /// Bir kaydırıcının tanımı. [key], motordaki Settings alanının adıdır;
@@ -21,6 +22,7 @@ class Control {
     this.index,
     this.count = 8,
     this.initial = 0,
+    this.mask = false,
   });
   final String key, label;
   final double min, max;
@@ -30,6 +32,9 @@ class Control {
 
   /// Dokunulmamışken geçerli değer.
   final double initial;
+
+  /// Seçili maskenin ayarı.
+  final bool mask;
 }
 
 const temp = Control('temp', 'Sıcaklık', 2000, 15000);
@@ -93,6 +98,9 @@ const hslColours = [
 /// "Önce" görünümünde korunan, renge dokunmayan alanlar.
 const _geometry = {'crop', 'angle', 'rotate', 'flip'};
 
+/// Yeri fotoğrafa bağlı olan, başka fotoğrafa kopyalanmayan alanlar.
+const _own = {..._geometry, 'masks'};
+
 /// Fotoğrafın kendisine özgü olan, görünüm uygulanınca değişmeyen alanlar.
 const _perPhoto = {'temp', 'tint', 'exposure'};
 final _look = {
@@ -147,15 +155,17 @@ class Editor extends ChangeNotifier {
 
   // ---- Değerler ----
 
-  double defaultOf(Control c) => switch (c.key) {
-    'temp' => photo?.info.temp ?? 6500,
-    'tint' => photo?.info.tint ?? 0,
-    'sharpen' => photo?.info.sharpen ?? 0,
-    'noiseColor' => photo?.info.noiseColor ?? 0,
-    _ => c.initial,
-  };
+  double defaultOf(Control c) => c.mask
+      ? c.initial
+      : switch (c.key) {
+          'temp' => photo?.info.temp ?? 6500,
+          'tint' => photo?.info.tint ?? 0,
+          'sharpen' => photo?.info.sharpen ?? 0,
+          'noiseColor' => photo?.info.noiseColor ?? 0,
+          _ => c.initial,
+        };
   double valueOf(Control c) {
-    final v = settings[c.key];
+    final v = (c.mask ? mask : settings)?[c.key];
     if (v == null) return defaultOf(c);
     return ((c.index == null ? v : (v as List)[c.index!]) as num).toDouble();
   }
@@ -163,12 +173,15 @@ class Editor extends ChangeNotifier {
   /// Kaydırma sırasında sürekli çağrılır; [endGesture]'a kadar olan
   /// değişiklikler tek geri alma adımı sayılır.
   void set(Control c, double v) {
+    if (c.mask) return changeMask({c.key: v}, gesture: 'mask${c.key}');
     if (c.key == 'angle') return _setAngle(v);
     _apply(_with(c, v), gesture: '${c.key}${c.index ?? ''}');
   }
 
   void reset(Control c) {
-    if (c.key == 'angle') {
+    if (c.mask) {
+      changeMask({c.key: c.initial});
+    } else if (c.key == 'angle') {
       _setAngle(0);
     } else if (c.index != null) {
       _apply(_with(c, 0));
@@ -212,8 +225,7 @@ class Editor extends ChangeNotifier {
   /// Hazır görünüm olarak kaydedilecek ayarlar.
   Settings presetSettings({required bool all}) => {
     for (final e in settings.entries)
-      if (all ? !_geometry.contains(e.key) : _look.contains(e.key))
-        e.key: e.value,
+      if (all ? !_own.contains(e.key) : _look.contains(e.key)) e.key: e.value,
   };
 
   Settings? _copied;
@@ -224,10 +236,10 @@ class Editor extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Kopyalananları uygular; kırpma [old]'daki gibi kalır.
+  /// Kopyalananları uygular; kırpma ve maskeler [old]'daki gibi kalır.
   Settings withCopied(Settings old) => {
     for (final e in old.entries)
-      if (_geometry.contains(e.key)) e.key: e.value,
+      if (_own.contains(e.key)) e.key: e.value,
     ...?_copied,
   };
 
@@ -283,6 +295,7 @@ class Editor extends ChangeNotifier {
   set cropping(bool v) {
     if (v == _cropping || photo == null) return;
     _cropping = v;
+    _masking = false;
     _showOriginal = false;
     notifyListeners();
   }
@@ -384,6 +397,166 @@ class Editor extends ChangeNotifier {
   void resetGeometry() {
     cropAspect = null;
     resetKeys(_geometry);
+  }
+
+  // ---- Maskeler ----
+
+  static const maxMasks = 8;
+  bool _masking = false;
+  bool get masking => _masking;
+  set masking(bool v) {
+    if (v == _masking || photo == null) return;
+    _masking = v;
+    _cropping = false;
+    _showOriginal = false;
+    selectMask(masks.isEmpty ? null : 0);
+  }
+
+  List<Settings> get masks => [
+    for (final m in settings['masks'] as List? ?? const [])
+      Settings.from(m as Map),
+  ];
+  int? _mask;
+
+  /// Seçili maskenin sırası; geri alma ile silinmiş olabilir.
+  int? get maskIndex => switch (_mask) {
+    final i? when i < masks.length => i,
+    _ => null,
+  };
+  Settings? get mask => switch (maskIndex) {
+    final i? => masks[i],
+    null => null,
+  };
+
+  MaskTool _tool = MaskTool.shape;
+  MaskTool get tool => _tool;
+  set tool(MaskTool v) {
+    _tool = v;
+    notifyListeners();
+  }
+
+  /// Fırça: boy, yumuşaklık ve güç, 0..100.
+  double brushSize = 40, brushFeather = 60, brushFlow = 100;
+  void setBrush({double? size, double? feather, double? flow}) {
+    brushSize = (size ?? brushSize).clamp(1, 100);
+    brushFeather = feather ?? brushFeather;
+    brushFlow = flow ?? brushFlow;
+    notifyListeners();
+  }
+
+  /// Uzun kenara göre fırça yarıçapı.
+  double get brushRadius => 0.002 + 0.2 * brushSize * brushSize / 1e4;
+
+  bool? _overlay;
+
+  /// Maskenin yeri kırmızı gösterilsin mi. Kullanıcı seçmediyse, maskenin
+  /// görünür bir etkisi olana kadar açıktır.
+  bool get overlay => _overlay ?? !maskControls.any((c) => valueOf(c) != 0);
+  set overlay(bool v) {
+    _overlay = v;
+    notifyListeners();
+  }
+
+  int? get shownMask =>
+      _masking && !_showOriginal && overlay ? maskIndex : null;
+
+  void selectMask(int? i) {
+    _mask = i;
+    _overlay = null;
+    final m = mask;
+    _tool = m == null || m['kind'] == 'brush' ? MaskTool.add : MaskTool.shape;
+    endGesture();
+    notifyListeners();
+  }
+
+  void addMask(String kind) {
+    final all = masks;
+    if (!ready || all.length >= maxMasks) return;
+    _apply({
+      ...settings,
+      'masks': [...all, newMask(kind, sourceMap, outputSize)],
+    });
+    selectMask(all.length);
+  }
+
+  void removeMask(int i) {
+    _setMasks(masks..removeAt(i));
+    selectMask(masks.isEmpty ? null : i.clamp(0, masks.length - 1));
+  }
+
+  /// Seçili maskenin ([at] verilirse onun) alanlarını değiştirir; null siler.
+  void changeMask(Map<String, Object?> change, {int? at, String? gesture}) {
+    final i = at ?? maskIndex;
+    if (i == null) return;
+    final all = masks, m = all[i];
+    for (final MapEntry(:key, :value) in change.entries) {
+      value == null ? m.remove(key) : m[key] = value;
+    }
+    _setMasks(all, gesture: gesture == null ? null : '$gesture$i');
+    if (gesture == null) endGesture();
+  }
+
+  void _setMasks(List<Settings> all, {String? gesture}) => _apply(
+    all.isEmpty
+        ? ({...settings}..remove('masks'))
+        : {...settings, 'masks': all},
+    gesture: gesture,
+  );
+
+  /// Kırpılmış çıktı ile kaynak fotoğraf arasındaki dönüşüm.
+  SourceMap get sourceMap => SourceMap(photo!.info.width, photo!.info.height, {
+    for (final e in settings.entries)
+      if (_geometry.contains(e.key)) e.key: e.value,
+  });
+
+  SourceMap? _strokeMap;
+  List<double> _points = const [];
+
+  /// Fırça darbesi. Konumlar çıktı pikselidir.
+  void beginStroke(ui.Offset at) {
+    if (!ready || showOriginal || mask == null || tool == MaskTool.shape) {
+      return;
+    }
+    endGesture();
+    _strokeMap = sourceMap;
+    _points = [];
+    _stroke(at);
+  }
+
+  void extendStroke(ui.Offset at) {
+    if (_strokeMap != null) _stroke(at);
+  }
+
+  void endStroke() {
+    _strokeMap = null;
+    endGesture();
+  }
+
+  void _stroke(ui.Offset at) {
+    final map = _strokeMap!, q = map.toSource(at);
+    final first = _points.isEmpty;
+    if (!first) {
+      final n = _points.length;
+      final dx = (q.dx - _points[n - 2]) * map.width;
+      final dy = (q.dy - _points[n - 1]) * map.height;
+      // Fırçaya göre küçük adımlar sonucu değiştirmez, kaydı büyütür.
+      if (ui.Offset(dx, dy).distance < brushRadius * map.long * 0.1) return;
+    }
+    double r(double v) => (v * 1e5).roundToDouble() / 1e5;
+    _points = [..._points, r(q.dx), r(q.dy)];
+    final old = mask?['strokes'] as List? ?? const [];
+    changeMask({
+      'strokes': [
+        ...first ? old : old.take(old.length - 1),
+        {
+          'radius': brushRadius,
+          'feather': brushFeather,
+          'flow': brushFlow,
+          'erase': tool == MaskTool.erase,
+          'points': _points,
+        },
+      ],
+    }, gesture: 'stroke');
   }
 
   // ---- Geri alma ----
@@ -496,6 +669,9 @@ class Editor extends ChangeNotifier {
     _redo.clear();
     endGesture();
     _cropping = false;
+    _masking = false;
+    _mask = null;
+    _overlay = null;
     _showOriginal = false;
     cropAspect = null;
     _view = null;

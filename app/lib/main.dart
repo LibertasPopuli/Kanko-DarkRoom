@@ -201,7 +201,7 @@ class _EditorPageState extends State<EditorPage> {
 
   void _browse() {
     if (!library.isOpen || editor.busy != null) return;
-    editor.cropping = false;
+    _endMode();
     unawaited(editor.leave());
     final path = editor.photo?.path;
     final e = path == null ? null : library.find(path);
@@ -394,7 +394,9 @@ class _EditorPageState extends State<EditorPage> {
         : editor.pasteSettings();
   }
 
-  void _endCrop() => editor.cropping = false;
+  void _endMode() => editor
+    ..cropping = false
+    ..masking = false;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -461,11 +463,12 @@ class _EditorPageState extends State<EditorPage> {
         const SingleActivator(LogicalKeyboardKey.keyG): _browse,
         const SingleActivator(LogicalKeyboardKey.keyR): () =>
             editor.cropping = !editor.cropping,
-        const SingleActivator(LogicalKeyboardKey.escape): editor.cropping
-            ? _endCrop
-            : _browse,
-        if (editor.cropping)
-          const SingleActivator(LogicalKeyboardKey.enter): _endCrop,
+        const SingleActivator(LogicalKeyboardKey.keyM): () =>
+            editor.masking = !editor.masking,
+        const SingleActivator(LogicalKeyboardKey.escape):
+            editor.cropping || editor.masking ? _endMode : _browse,
+        if (editor.cropping || editor.masking)
+          const SingleActivator(LogicalKeyboardKey.enter): _endMode,
       },
     },
     child: Focus(
@@ -521,6 +524,8 @@ class _EditorPageState extends State<EditorPage> {
                 color: Theme.of(context).colorScheme.surface,
                 child: editor.cropping
                     ? CropPanel(editor: editor)
+                    : editor.masking
+                    ? MaskPanel(editor: editor)
                     : Panel(editor: editor, presets: presets),
               );
               return wide
@@ -779,6 +784,12 @@ class _EditorPageState extends State<EditorPage> {
                   ? () => editor.cropping = !editor.cropping
                   : null,
               icon: const Icon(Icons.crop),
+            ),
+            IconButton(
+              tooltip: 'Maskeler (M)',
+              isSelected: editor.masking,
+              onPressed: ready ? () => editor.masking = !editor.masking : null,
+              icon: const Icon(Icons.brush_outlined),
             ),
             IconButton(
               tooltip: 'Önce / sonra',
