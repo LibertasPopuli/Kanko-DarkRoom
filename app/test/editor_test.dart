@@ -357,4 +357,74 @@ void main() {
     expect(e.withCopied({}).keys, ['lens', 'lensPick']);
     await e.photo!.render(e.settings, _view);
   });
+
+  testWidgets('leke silme: kapat, kaynağı değiştir, geri getir', (t) async {
+    await t.runAsync(() async {
+      // Gri zeminde siyah nokta.
+      final rec = ui.PictureRecorder();
+      ui.Canvas(rec)
+        ..drawColor(const ui.Color(0xFF808080), ui.BlendMode.src)
+        ..drawCircle(const ui.Offset(150, 100), 6, ui.Paint());
+      final img = await rec.endRecording().toImage(300, 200);
+      final png = await img.toByteData(format: ui.ImageByteFormat.png);
+      final f = File('${dir.path}/leke.png')
+        ..writeAsBytesSync(png!.buffer.asUint8List());
+      await e.open(f.path);
+      int dark() =>
+          [for (var i = 0; i < 100; i++) e.histogram![i]]
+              .reduce((a, b) => a + b);
+      await redraw(
+        e,
+        () => e.setView(
+          const ViewSpec(ui.Rect.fromLTWH(0, 0, 300, 200), 300, 200),
+        ),
+      );
+      expect(dark(), greaterThan(80));
+      e
+        ..setLens(true)
+        ..set(lensManual[2], 40) // perspektif: konumlar yine tutmalı
+        ..healing = true
+        ..healSize = 60;
+      expect(e.healRadius, greaterThan(7));
+      final at = e.photo!.locate(e.settings, const [
+        ui.Offset(0.5, 0.5),
+      ], toSource: false).single;
+      await redraw(
+        e,
+        () => e
+          ..beginHeal(at)
+          ..endHeal(),
+      );
+      await settle(
+        e,
+        () => dark() == 0 && e.healMarks.$1.single.source.isNotEmpty,
+      );
+      expect(e.healIndex, 0);
+      final (marks, radii) = e.healMarks;
+      expect((marks.single.path.single - at).distance, lessThan(0.1));
+      expect(radii.single, closeTo(e.healRadius, 0.5));
+
+      final from = marks.single.source.single;
+      await redraw(e, () {
+        e.grabHeal(from);
+        for (var i = 1; i <= 5; i++) {
+          e.dragHeal(from + ui.Offset(i * 2, 0), source: true);
+        }
+        e.endGesture();
+      });
+      expect((e.healMarks.$1.single.source.single - from).dx, closeTo(10, 0.5));
+      e.undo();
+      expect(e.heal!['source'], isNull);
+      e.redo();
+      e.autoHeal();
+      expect(e.heal!['source'], isNull);
+
+      // Kopyalanmaz; geri getirilince leke döner.
+      e.copySettings();
+      expect(e.withCopied(const {})['heals'], isNull);
+      await redraw(e, e.removeHeal);
+      await settle(e, () => dark() > 80);
+      expect(e.settings.containsKey('heals'), isFalse);
+    });
+  });
 }

@@ -14,6 +14,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'editor.dart';
 import 'engine.dart';
 import 'gallery.dart';
+import 'heal.dart';
 import 'l10n.dart';
 import 'library.dart';
 import 'panel.dart';
@@ -436,12 +437,15 @@ class _EditorPageState extends State<EditorPage> {
 
   void _endMode() => editor
     ..cropping = false
+    ..healing = false
     ..masking = false;
 
   // ---- Araçlar ----
 
   Tool get _active => editor.cropping
       ? Tool.crop
+      : editor.healing
+      ? Tool.heal
       : editor.masking
       ? Tool.mask
       : _tool;
@@ -454,6 +458,8 @@ class _EditorPageState extends State<EditorPage> {
     switch (t) {
       case Tool.crop:
         editor.cropping = true;
+      case Tool.heal:
+        editor.healing = true;
       case Tool.mask:
         editor.masking = true;
       default:
@@ -462,8 +468,11 @@ class _EditorPageState extends State<EditorPage> {
     }
   }
 
-  /// Kısayol: kırpma ve maske aynı tuşla kapanır.
-  void _toggleTool(Tool t) => _active == t && (t == Tool.crop || t == Tool.mask)
+  bool get _inMode => editor.cropping || editor.healing || editor.masking;
+
+  /// Kısayol: kırpma, leke ve maske aynı tuşla kapanır.
+  void _toggleTool(Tool t) =>
+      _active == t && (t == Tool.crop || t == Tool.heal || t == Tool.mask)
       ? _endMode()
       : _select(t);
 
@@ -544,10 +553,12 @@ class _EditorPageState extends State<EditorPage> {
     } else ...{
       const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _step(-1),
       const SingleActivator(LogicalKeyboardKey.arrowRight): () => _step(1),
-      const SingleActivator(LogicalKeyboardKey.escape):
-          editor.cropping || editor.masking ? _endMode : _browse,
-      if (editor.cropping || editor.masking)
-        const SingleActivator(LogicalKeyboardKey.enter): _endMode,
+      const SingleActivator(LogicalKeyboardKey.escape): _inMode
+          ? _endMode
+          : _browse,
+      if (editor.heal != null)
+        const SingleActivator(LogicalKeyboardKey.delete): editor.removeHeal,
+      if (_inMode) const SingleActivator(LogicalKeyboardKey.enter): _endMode,
     },
   };
 
@@ -624,13 +635,14 @@ class _EditorPageState extends State<EditorPage> {
         selected: _active,
         onSelect: _select,
         axis: side ? Axis.vertical : Axis.horizontal,
-        labels: !side || box.maxHeight >= 560,
+        labels: !side || box.maxHeight >= 620,
       ),
     );
     final panel = Material(
       color: surface,
       child: switch (_active) {
         Tool.crop => CropPanel(editor: editor),
+        Tool.heal => HealPanel(editor: editor),
         Tool.mask => MaskPanel(editor: editor),
         _ => Panel(
           editor: editor,

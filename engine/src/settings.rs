@@ -1,6 +1,7 @@
 //! Düzenleme ayarları ve bunların GPU parametrelerine çevrilmesi.
 use crate::decode::Source;
 use crate::gpu::{Pass, Step};
+use crate::heal::Spot;
 use crate::lens::Warp;
 use crate::mask::{self, Kind, Mask};
 use crate::noise::{Noise, SCALES};
@@ -48,6 +49,8 @@ pub struct Settings {
     pub grade_blend: Option<f64>,
     pub grade_balance: f64,
     pub masks: Vec<Mask>,
+    /// Kapatılan lekeler, uygulanma sırasıyla (heal.rs).
+    pub heals: Vec<Spot>,
     /// Renk bazlı ayarlar; sıra: kırmızı, turuncu, sarı, yeşil, turkuaz, mavi, mor, eflatun.
     pub hue: [f64; 8],
     pub sat: [f64; 8],

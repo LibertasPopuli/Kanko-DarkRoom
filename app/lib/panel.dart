@@ -20,6 +20,7 @@ enum Tool {
   effects(Act.effects, Icons.auto_awesome_outlined),
   lens(Act.lens, Icons.camera_outlined),
   crop(Act.crop, Icons.crop),
+  heal(Act.heal, Icons.healing),
   mask(Act.mask, Icons.brush_outlined);
 
   const Tool(this.act, this.icon);
@@ -44,6 +45,7 @@ enum Tool {
 
   Set<String> get keys => switch (this) {
     crop => const {'crop', 'angle', 'rotate', 'flip'},
+    heal => const {'heals'},
     mask => const {'masks'},
     lens => lensKeys.toSet(),
     _ => {for (final c in controls) c.key, for (final s in subs) ...s.keys},
@@ -98,7 +100,7 @@ class ToolBarStrip extends StatelessWidget {
     builder: (context, box) {
       final flat = axis == Axis.horizontal;
       final n = Tool.values.length;
-      final width = flat ? math.max(box.maxWidth / n, 46.0) : 76.0;
+      final width = flat ? math.max(box.maxWidth / n, 40.0) : 76.0;
       return SingleChildScrollView(
         scrollDirection: axis,
         child: Flex(

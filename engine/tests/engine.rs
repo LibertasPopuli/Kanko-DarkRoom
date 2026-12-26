@@ -425,6 +425,96 @@ fn masks_change_only_their_area() {
     assert!(c[0] > c[2] + 15, "{c:?}");
 }
 
+/// Yavaş geçişli, ince dokulu zemin; `spot` içindeyse koyu leke.
+fn textured(x: u32, y: u32, spots: &[(f64, f64, f64)]) -> [u8; 3] {
+    let v = 90.0 + 80.0 * x as f64 / 900.0 + 12.0 * (hash(x / 2, y / 2) - 0.5);
+    let hit = spots.iter().any(|s| (x as f64 - s.0).hypot(y as f64 - s.1) < s.2);
+    let v = if hit { v * 0.4 } else { v };
+    [(v * 1.1) as u8, v as u8, (v * 0.8) as u8]
+}
+
+#[test]
+fn healing_hides_spots_and_nothing_else() {
+    use negatif_engine::heal::Spot;
+    let spots = [(200.0, 200.0, 9.0), (240.0, 206.0, 9.0), (700.0, 420.0, 30.0), (4.0, 300.0, 9.0), (895.0, 595.0, 12.0)];
+    let p = Photo::open(&png("heal.png", 900, 600, |x, y| textured(x, y, &spots))).unwrap();
+    let clean = Photo::open(&png("heal0.png", 900, 600, |x, y| textured(x, y, &[]))).unwrap();
+    let dot = |x: f64, y: f64, r: f64| Spot { points: vec![x / 900.0, y / 600.0], radius: r / 900.0, source: None };
+    let mut s = Settings { heals: spots.iter().map(|s| dot(s.0, s.1, s.2 * 1.5)).collect(), ..Default::default() };
+    let before = p.develop_full(&Settings::default()).unwrap();
+    let want = clean.develop_full(&Settings::default()).unwrap();
+    let after = p.develop_full(&s).unwrap();
+    // Lekelerin yerinde ortalama ve doku lekesiz fotoğraftaki gibi.
+    for (i, (x, y, r)) in spots.iter().enumerate() {
+        let k = (r * 0.7) as u32;
+        let (x, y) = (*x as u32, *y as u32);
+        let area = [x.saturating_sub(k), y.saturating_sub(k), (x + k).min(900), (y + k).min(600)];
+        let ((m, d), (wm, wd)) = (stats(&after, area), stats(&want, area));
+        assert!((m - wm).abs() < 4.0 && (d - wd).abs() < 2.5, "{i}: {m} {d}, beklenen {wm} {wd}");
+        assert!((stats(&before, area).0 - wm).abs() > 25.0);
+    }
+    for (x, y, c) in after.enumerate_pixels() {
+        let near = spots.iter().any(|s| (x as f64 + 0.5 - s.0).hypot(y as f64 + 0.5 - s.1) <= s.2 * 1.5 + 1.0);
+        assert!(near || c == before.get_pixel(x, y), "{x} {y}");
+    }
+    // Küçültülmüş önizleme de aynı şeyi gösterir.
+    let v = whole(&p, &s, 225);
+    let small = render(&p, &s, &v);
+    let plain = render(&clean, &Settings::default(), &v);
+    for (x, y, _) in spots {
+        let (x, y) = ((x / 4.0) as u32, (y / 4.0) as u32);
+        let (a, b) = (small.get_pixel(x, y).0[1], plain.get_pixel(x, y).0[1]);
+        assert!(a.abs_diff(b) <= 8, "{x} {y}: {a} {b}");
+    }
+    // Elle seçilen kaynak ve sonradan silinen leke.
+    let auto = p.heal_sources(&s);
+    assert_eq!(auto.len(), spots.len());
+    s.heals[2].source = Some([-0.3, 0.0]);
+    assert_eq!(p.heal_sources(&s)[2], [-0.3, 0.0]);
+    assert!(p.develop_full(&s).unwrap() != after);
+    s.heals.clear();
+    assert!(p.develop_full(&s).unwrap() == before);
+}
+
+#[test]
+fn healing_a_stroke_follows_edges_and_light() {
+    use negatif_engine::heal::Spot;
+    // Yatay çizgili zemin üzerinde dikey tel.
+    let wall = |_: u32, y: u32| if y % 60 < 30 { 180u8 } else { 100 };
+    let p = Photo::open(&png("wire.png", 800, 600, |x, y| if x.abs_diff(400) < 4 { [20; 3] } else { [wall(x, y); 3] })).unwrap();
+    let s = Settings {
+        heals: vec![Spot { points: vec![0.5, 0.1, 0.5, 0.9], radius: 9.0 / 800.0, source: None }],
+        ..Default::default()
+    };
+    let i = p.develop_full(&s).unwrap();
+    for y in (75..525).step_by(15) {
+        let c = i.get_pixel(400, y).0[1];
+        assert!(c.abs_diff(wall(400, y)) < 12 || y % 30 < 3 || y % 30 > 27, "{y}: {c}");
+    }
+}
+
+#[test]
+fn locate_round_trips_through_lens_and_geometry() {
+    let p = Photo::open(&png("loc.png", 900, 600, |x, y| textured(x, y, &[]))).unwrap();
+    let s = set(|s| {
+        s.rotate = 1;
+        s.flip = true;
+        s.angle = 7.0;
+        s.crop = Some([0.2, 0.1, 0.6, 0.7]);
+        s.lens_distortion = 60.0;
+        s.perspective_y = 40.0;
+    });
+    let (w, h) = p.output_size(&s);
+    let all = [[0.0, 0.0], [w as f64, h as f64], [w as f64 * 0.3, h as f64 * 0.8]];
+    let mut q = all;
+    p.locate(&s, &mut q, true);
+    assert!(q.iter().flatten().all(|v| (0.0..=1.0).contains(v)), "{q:?}");
+    p.locate(&s, &mut q, false);
+    for (a, b) in all.iter().zip(q) {
+        assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 0.05, "{a:?} {b:?}");
+    }
+}
+
 #[test]
 fn mask_luminance_range_and_overlay() {
     use negatif_engine::mask::{Kind, Mask};

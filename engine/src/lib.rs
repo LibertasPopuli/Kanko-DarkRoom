@@ -7,6 +7,7 @@ pub mod ffi;
 pub mod geometry;
 mod gpu;
 mod guide;
+pub mod heal;
 pub mod lens;
 pub mod mask;
 mod noise;
@@ -20,7 +21,7 @@ use geometry::Geometry;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Dışa aktarmada bir seferde işlenen parçanın kenarı.
 const TILE: u32 = 2048;
@@ -39,6 +40,7 @@ pub struct Photo {
     guide_size: [f64; 2],
     haze: [f32; 3],
     brushes: Mutex<Brushes>,
+    heals: Mutex<heal::Heals>,
     lenses: OnceLock<Vec<lens::Match>>,
     view: Mutex<Slot>,
     histogram: Mutex<Slot>,
@@ -59,7 +61,8 @@ struct Brushes {
 /// Son kullanılan GPU kaynakları. Yalnızca ayar değişince yeniden yükleme yapılmaz.
 #[derive(Default)]
 struct Slot {
-    tile: Option<(TileRect, gpu::Tile)>,
+    /// Bölge ve içindeki leke silmenin sürümü (heal::Heals).
+    tile: Option<(TileRect, u64, gpu::Tile)>,
     /// `tile`a uygulanmış komşuluk işlemleri.
     detail: Vec<(gpu::Pass, gpu::Step)>,
     target: Option<gpu::Target>,
@@ -172,7 +175,7 @@ impl Photo {
         let guide = gpu.guide(g.width, g.height, &g.data);
         let guide_size = [g.width as f64, g.height as f64];
         let brushes = Mutex::new(Brushes { texture: gpu.brushes(1, 1, 1), layers: Vec::new() });
-        Ok(Photo { path: path.to_owned(), src, levels, noise, guide, guide_size, haze: g.haze, brushes, lenses: OnceLock::new(), view: Mutex::default(), histogram: Mutex::default() })
+        Ok(Photo { path: path.to_owned(), src, levels, noise, guide, guide_size, haze: g.haze, brushes, heals: Mutex::default(), lenses: OnceLock::new(), view: Mutex::default(), histogram: Mutex::default() })
     }
 
     pub fn info(&self) -> Info {
@@ -294,18 +297,19 @@ impl Photo {
             level += 1;
         };
 
+        let (healed, version) = self.heals(&settings.heals);
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
         let Slot { tile, detail, target } = &mut *slot;
-        if !tile.as_ref().is_some_and(|(r, _)| *r == rect) {
-            let reuse = tile.take().filter(|(_, t)| t.width == rect.width && t.height == rect.height);
-            let t = reuse.map_or_else(|| gpu.tile(rect.width, rect.height), |(_, t)| t);
-            gpu.upload(&t, &self.pixels(&rect));
-            *tile = Some((rect, t));
+        if !tile.as_ref().is_some_and(|(r, v, _)| (*r, *v) == (rect, version)) {
+            let reuse = tile.take().filter(|(_, _, t)| t.width == rect.width && t.height == rect.height);
+            let t = reuse.map_or_else(|| gpu.tile(rect.width, rect.height), |(_, _, t)| t);
+            gpu.upload(&t, &self.pixels(&rect, &healed));
+            *tile = Some((rect, version, t));
             detail.clear();
         }
         let steps = settings.detail(&self.src, &self.noise, rect.level);
         if *detail != steps {
-            gpu.run_detail(&mut tile.as_mut().unwrap().1, &steps);
+            gpu.run_detail(&mut tile.as_mut().unwrap().2, &steps);
             *detail = steps;
         }
         if !target.as_ref().is_some_and(|t| t.width == view.out_width && t.height == view.out_height) {
@@ -347,7 +351,7 @@ impl Photo {
         let long = full[0].max(full[1]);
         params.place[..3].copy_from_slice(&[f / long, f * origin[0] / long, f * origin[1] / long].map(|v| v as f32));
         params.show = [view.show_mask.map_or(-1.0, |i| i as f32), brush_long as f32, 0.0, 0.0];
-        gpu.render(&tile.as_ref().unwrap().1, target.as_ref().unwrap(), &self.guide, &brushes, &params, row)
+        gpu.render(&tile.as_ref().unwrap().2, target.as_ref().unwrap(), &self.guide, &brushes, &params, row)
     }
 
     /// Görünüm için gereken kaynak bölgesi (örnekleme payıyla).
@@ -393,16 +397,56 @@ impl Photo {
         TileRect { level, x, y, width, height }
     }
 
-    fn pixels(&self, r: &TileRect) -> Vec<u16> {
-        let (w, data) = match r.level {
-            0 => (self.src.width, &self.src.data),
-            l => (self.levels[l - 1].width, &self.levels[l - 1].data),
-        };
+    fn planes(&self) -> Vec<heal::Plane<'_>> {
+        std::iter::once((self.src.width, self.src.height, &self.src.data))
+            .chain(self.levels.iter().map(|l| (l.width, l.height, &l.data)))
+            .map(|(w, h, data)| heal::Plane { width: w as usize, height: h as usize, data })
+            .collect()
+    }
+
+    /// Lekeleri silinmiş bölgeler ve sürümü.
+    fn heals(&self, spots: &[heal::Spot]) -> (Arc<heal::Overlay>, u64) {
+        let mut h = self.heals.lock().unwrap_or_else(|e| e.into_inner());
+        h.update(&self.planes(), spots);
+        (h.done.clone(), h.version)
+    }
+
+    /// Her lekenin kapatıldığı dokunun uzaklığı (0..1).
+    pub fn heal_sources(&self, settings: &Settings) -> Vec<[f64; 2]> {
+        self.heals(&settings.heals);
+        self.heals.lock().unwrap_or_else(|e| e.into_inner()).sources.clone()
+    }
+
+    /// Çıktı pikselini ham fotoğraftaki yerine (0..1) ya da tersine çevirir;
+    /// lens düzeltmesi dahil.
+    pub fn locate(&self, settings: &Settings, points: &mut [[f64; 2]], to_source: bool) {
+        let size = [self.src.width as f64, self.src.height as f64];
+        let geo = Geometry::new(self.src.width, self.src.height, settings, false);
+        let found: &[lens::Match] = if settings.lens { self.lenses() } else { &[] };
+        let warp = lens::Warp::new(&self.src, settings, found, &geo.map);
+        let hd = size[0].hypot(size[1]) / 2.0;
+        let [a, b] = geo.map;
+        for p in points {
+            if to_source {
+                let q = [a[0] * p[0] + a[1] * p[1] + a[2], b[0] * p[0] + b[1] * p[1] + b[2]];
+                let q = warp.map(std::array::from_fn(|i| (q[i] - size[i] / 2.0) / hd));
+                *p = std::array::from_fn(|i| (q[i] * hd + size[i] / 2.0) / size[i]);
+            } else {
+                let q = warp.unmap(std::array::from_fn(|i| (p[i] - 0.5) * size[i] / hd));
+                let (x, y) = (q[0] * hd + size[0] / 2.0 - a[2], q[1] * hd + size[1] / 2.0 - b[2]);
+                let det = a[0] * b[1] - a[1] * b[0];
+                *p = [(b[1] * x - a[1] * y) / det, (a[0] * y - b[0] * x) / det];
+            }
+        }
+    }
+
+    fn pixels(&self, r: &TileRect, healed: &heal::Overlay) -> Vec<u16> {
+        let plane = self.planes()[r.level];
         let mut px = vec![0u16; r.width as usize * r.height as usize * 4];
-        px.par_chunks_mut(r.width as usize * 4).enumerate().for_each(|(y, row)| {
-            let o = ((r.y as usize + y) * w as usize + r.x as usize) * 3;
-            let src = data[o..o + r.width as usize * 3].as_chunks::<3>().0;
-            for (d, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+        let blank = || vec![0u16; r.width as usize * 3];
+        px.par_chunks_mut(r.width as usize * 4).enumerate().for_each_init(blank, |src, (y, row)| {
+            healed.read(plane, r.level, r.x as usize, r.y as usize + y, src);
+            for (d, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<3>().0) {
                 *d = [s[0], s[1], s[2], 0];
             }
         });

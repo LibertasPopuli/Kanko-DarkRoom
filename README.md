@@ -13,6 +13,7 @@ Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
   - `src/exif.rs`: çekim bilgilerinin JPEG'e taşınması
   - `src/thumb.rs`: galeri için küçük resimler
   - `src/mask.rs`: bölgesel düzenleme maskeleri ve fırça
+  - `src/heal.rs`: leke silme
   - `src/lens.rs`: lens tanıma, lens düzeltme ve perspektif
   - `src/color.rs`: Kelvin/ton modeli
   - `src/geometry.rs`, `src/curve.rs`: kırpma/döndürme ve ton eğrisi

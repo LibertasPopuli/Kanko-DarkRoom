@@ -25,6 +25,20 @@ external void _close(Pointer<Void> photo);
 external Pointer<Utf8> _info(Pointer<Void> photo);
 @Native<Pointer<Utf8> Function(Pointer<Void>)>(symbol: 'ng_lenses')
 external Pointer<Utf8> _lenses(Pointer<Void> photo);
+@Native<Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>)>(
+  symbol: 'ng_heal_sources',
+)
+external Pointer<Utf8> _healSources(Pointer<Void> photo, Pointer<Utf8> json);
+@Native<
+  Bool Function(Pointer<Void>, Pointer<Utf8>, Pointer<Double>, ffi.Size, Bool)
+>(symbol: 'ng_locate')
+external bool _locate(
+  Pointer<Void> photo,
+  Pointer<Utf8> json,
+  Pointer<Double> points,
+  int n,
+  bool toSource,
+);
 @Native<Void Function(Pointer<Utf8>)>(symbol: 'ng_free_string')
 external void _freeString(Pointer<Utf8> s);
 @Native<
@@ -279,6 +293,36 @@ class Photo {
     ];
   }
 
+  /// Her lekenin kapatıldığı dokunun uzaklığı (0..1).
+  Future<List<Offset>> healSources(Settings settings) async {
+    final h = _handle, json = jsonEncode(settings);
+    final out = await _worker.run(() => _healSourcesJob(h, json));
+    return [
+      for (final [x as num, y as num] in (jsonDecode(out) as List).cast<List>())
+        Offset(x.toDouble(), y.toDouble()),
+    ];
+  }
+
+  /// Çıktı pikselleri -> ham fotoğraftaki yerleri (0..1) ya da tersi. Lens
+  /// düzeltmesini de hesaba katar. Fotoğraf kapatılmadan çağrılmalı.
+  List<Offset> locate(
+    Settings settings,
+    List<Offset> points, {
+    required bool toSource,
+  }) => using((a) {
+    final p = a<Double>(math.max(points.length, 1) * 2);
+    for (final (i, q) in points.indexed) {
+      p[i * 2] = q.dx;
+      p[i * 2 + 1] = q.dy;
+    }
+    final json = jsonEncode(settings).toNativeUtf8(allocator: a);
+    final h = Pointer<Void>.fromAddress(_handle);
+    if (!_locate(h, json, p, points.length, toSource)) _fail();
+    return [
+      for (var i = 0; i < points.length; i++) Offset(p[i * 2], p[i * 2 + 1]),
+    ];
+  });
+
   Future<void> exportJpeg(
     Settings settings,
     String path, {
@@ -359,6 +403,17 @@ String _lensesJob(int h) {
   _freeString(s);
   return json;
 }
+
+String _healSourcesJob(int h, String json) => using((a) {
+  final s = _healSources(
+    Pointer.fromAddress(h),
+    json.toNativeUtf8(allocator: a),
+  );
+  if (s == nullptr) _fail();
+  final out = s.toDartString();
+  _freeString(s);
+  return out;
+});
 
 void _exportJob(int h, String json, String path, String options) => using((a) {
   final ok = _exportJpeg(

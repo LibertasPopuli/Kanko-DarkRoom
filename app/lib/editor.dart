@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 
 import 'crop.dart';
 import 'engine.dart';
+import 'heal.dart' show HealMark;
 import 'l10n.dart';
 import 'mask.dart';
 import 'store.dart';
@@ -116,7 +117,7 @@ const hslColours = [
 const _geometry = {'crop', 'angle', 'rotate', 'flip'};
 
 /// Yeri fotoğrafa bağlı olan, başka fotoğrafa kopyalanmayan alanlar.
-const _own = {..._geometry, 'masks', 'perspectiveY', 'perspectiveX'};
+const _own = {..._geometry, 'masks', 'heals', 'perspectiveY', 'perspectiveX'};
 
 /// "Önce" görünümünde korunanlar: kare yerinden oynamasın.
 const _frame = {..._geometry, ...lensKeys};
@@ -341,7 +342,7 @@ class Editor extends ChangeNotifier {
   set cropping(bool v) {
     if (v == _cropping || photo == null) return;
     _cropping = v;
-    _masking = false;
+    _masking = _healing = false;
     _showOriginal = false;
     notifyListeners();
   }
@@ -453,7 +454,7 @@ class Editor extends ChangeNotifier {
   set masking(bool v) {
     if (v == _masking || photo == null) return;
     _masking = v;
-    _cropping = false;
+    _cropping = _healing = false;
     _showOriginal = false;
     selectMask(masks.isEmpty ? null : 0);
   }
@@ -605,6 +606,237 @@ class Editor extends ChangeNotifier {
     }, gesture: 'stroke');
   }
 
+  // ---- Leke silme ----
+
+  bool _healing = false;
+  bool get healing => _healing;
+  set healing(bool v) {
+    if (v == _healing || photo == null) return;
+    _healing = v;
+    _cropping = _masking = _showOriginal = false;
+    _heal = null;
+    _healPath = const [];
+    endGesture();
+    // Kapatılan yerlerin kaynakları da öğrenilsin.
+    _refresh();
+  }
+
+  double _healSize = 30;
+  double get healSize => _healSize;
+  set healSize(double v) {
+    _healSize = v.clamp(1, 100);
+    notifyListeners();
+  }
+
+  /// Fırçanın yarıçapı, çıktı pikseli.
+  double get healRadius =>
+      (0.001 + 0.07 * _healSize * _healSize / 1e4) *
+      photo!.info.width.clamp(photo!.info.height, double.infinity);
+
+  bool _showHeals = true;
+  bool get showHeals => _showHeals;
+  set showHeals(bool v) {
+    _showHeals = v;
+    if (!v) _heal = null;
+    notifyListeners();
+  }
+
+  List<Settings> get heals => [
+    for (final h in settings['heals'] as List? ?? const [])
+      Settings.from(h as Map),
+  ];
+  int? _heal;
+
+  /// Seçili lekenin sırası; geri alma ile silinmiş olabilir.
+  int? get healIndex => switch (_heal) {
+    final i? when i < heals.length => i,
+    _ => null,
+  };
+  Settings? get heal => switch (healIndex) {
+    final i? => heals[i],
+    null => null,
+  };
+  void selectHeal(int? i) {
+    _heal = i;
+    notifyListeners();
+  }
+
+  /// Motorun seçtiği kaynaklar.
+  List<ui.Offset> _sources = const [];
+
+  /// Konumları etkileyen ayarlar.
+  Settings get _placing => {
+    for (final e in settings.entries)
+      if (_frame.contains(e.key)) e.key: e.value,
+  };
+
+  static List<ui.Offset> _offsets(Object? v) {
+    final p = [for (final n in v! as List) (n as num).toDouble()];
+    return [
+      for (var i = 0; i + 1 < p.length; i += 2) ui.Offset(p[i], p[i + 1]),
+    ];
+  }
+
+  ui.Offset? _sourceOf(int i, Settings h) => h['source'] == null
+      ? _sources.elementAtOrNull(i)
+      : _offsets(h['source']).single;
+
+  (Object, Object, List<HealMark>, List<double>)? _marks;
+
+  /// Lekelerin çıktıdaki yerleri ve yarıçapları (çıktı pikseli).
+  (List<HealMark>, List<double>) get healMarks {
+    if (_marks case (final s, final src, final m, final r)
+        when identical(s, settings) && identical(src, _sources)) {
+      return (m, r);
+    }
+    final i = photo!.info;
+    final long = i.width > i.height ? i.width : i.height;
+    final all = heals;
+    // Tek çağrıda çevir: her leke için çizgi, bir yarıçap noktası, kaynak.
+    final flat = <ui.Offset>[];
+    for (final (n, h) in all.indexed) {
+      final path = _offsets(h['points']), by = _sourceOf(n, h);
+      flat
+        ..addAll(path)
+        ..add(
+          path.first +
+              ui.Offset((h['radius']! as num) * long / i.width.toDouble(), 0),
+        )
+        ..addAll([
+          if (by != null)
+            for (final p in path) p + by,
+        ]);
+    }
+    final out = photo!.locate(_placing, flat, toSource: false);
+    final marks = <HealMark>[], radii = <double>[];
+    var at = 0;
+    for (final (n, h) in all.indexed) {
+      final count = (h['points']! as List).length ~/ 2;
+      final path = out.sublist(at, at + count);
+      radii.add((out[at + count] - path.first).distance);
+      at += count + 1;
+      final has = _sourceOf(n, h) != null;
+      marks.add((
+        path: path,
+        source: has ? out.sublist(at, at + count) : const [],
+      ));
+      if (has) at += count;
+    }
+    _marks = (settings, _sources, marks, radii);
+    return (marks, radii);
+  }
+
+  List<ui.Offset> _healPath = const [];
+
+  /// Çizilmekte olan darbe, çıktı pikseli.
+  List<ui.Offset> get healPath => _healPath;
+
+  void beginHeal(ui.Offset at) {
+    if (!ready || showOriginal) return;
+    endGesture();
+    _heal = null;
+    _healPath = [at];
+    notifyListeners();
+  }
+
+  void extendHeal(ui.Offset at) {
+    if (_healPath.isEmpty ||
+        (at - _healPath.last).distance < healRadius * 0.25) {
+      return;
+    }
+    _healPath = [..._healPath, at];
+    notifyListeners();
+  }
+
+  static double _round(double v) => (v * 1e5).roundToDouble() / 1e5;
+
+  /// Darbe bitince leke bir kerede kapatılır.
+  void endHeal() {
+    final path = _healPath;
+    if (path.isEmpty || !ready) return;
+    _healPath = const [];
+    final i = photo!.info;
+    final out = photo!.locate(_placing, [
+      ...path,
+      path.first + ui.Offset(healRadius, 0),
+    ], toSource: true);
+    final edge = out.removeLast() - out.first;
+    final all = heals;
+    _setHeals([
+      ...all,
+      {
+        'points': [
+          for (final p in out) ...[_round(p.dx), _round(p.dy)],
+        ],
+        'radius':
+            ui.Offset(edge.dx * i.width, edge.dy * i.height).distance /
+            (i.width > i.height ? i.width : i.height),
+      },
+    ]);
+    endGesture();
+    selectHeal(all.length);
+  }
+
+  (Settings, ui.Offset grab, ui.Offset source)? _healDrag;
+
+  /// Seçili lekeyi ya da kaynağını tutar.
+  void grabHeal(ui.Offset at) {
+    final i = healIndex;
+    if (i == null || !ready) return;
+    endGesture();
+    final h = heals[i];
+    _healDrag = (
+      h,
+      photo!.locate(_placing, [at], toSource: true).single,
+      _sourceOf(i, h) ?? ui.Offset.zero,
+    );
+  }
+
+  void dragHeal(ui.Offset at, {required bool source}) {
+    final i = healIndex;
+    if ((_healDrag, i) case ((final h, final grab, final from), final i?)) {
+      final d = photo!.locate(_placing, [at], toSource: true).single - grab;
+      _setHeals(
+        heals
+          ..[i] = {
+            ...h,
+            if (source)
+              'source': [_round(from.dx + d.dx), _round(from.dy + d.dy)]
+            else
+              'points': [
+                for (final p in _offsets(h['points'])) ...[
+                  _round(p.dx + d.dx),
+                  _round(p.dy + d.dy),
+                ],
+              ],
+          },
+        gesture: 'heal$i$source',
+      );
+    }
+  }
+
+  void autoHeal() {
+    final i = healIndex;
+    if (i == null) return;
+    _setHeals(heals..[i].remove('source'));
+    endGesture();
+  }
+
+  void removeHeal() {
+    final i = healIndex;
+    if (i == null) return;
+    _setHeals(heals..removeAt(i));
+    endGesture();
+    selectHeal(null);
+  }
+
+  void _setHeals(List<Settings> all, {String? gesture}) => _apply(
+    all.isEmpty
+        ? ({...settings}..remove('heals'))
+        : {...settings, 'heals': all},
+    gesture: gesture,
+  );
+
   // ---- Geri alma ----
 
   final _undo = <Settings>[], _redo = <Settings>[];
@@ -715,8 +947,10 @@ class Editor extends ChangeNotifier {
     _redo.clear();
     endGesture();
     _cropping = false;
-    _masking = false;
-    _mask = null;
+    _masking = _healing = false;
+    _mask = _heal = null;
+    _sources = const [];
+    _healPath = const [];
     _overlay = null;
     _showOriginal = false;
     cropAspect = null;
@@ -802,6 +1036,10 @@ class Editor extends ChangeNotifier {
         frame = RenderedFrame(next, view, size);
         histogram = f.histogram;
         frameTime = watch.elapsed;
+        if (_healing && !_showOriginal) {
+          final sources = await p.healSources(settings);
+          if (photo == p) _sources = sources;
+        }
       } catch (e) {
         // Fotoğraf bu arada değiştiyse eski kareye ait hata önemsizdir.
         if (photo == p) error = '$e';

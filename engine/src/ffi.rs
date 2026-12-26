@@ -77,8 +77,34 @@ pub unsafe extern "C" fn ng_lenses(photo: *const Photo) -> *mut c_char {
     .map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
+/// Her lekenin kapatıldığı dokunun uzaklığı (JSON). `ng_free_string` ile bırakılır.
 /// # Safety
-/// `s`, `ng_info` veya `ng_lenses` sonucu olmalı.
+/// `photo` açık olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_heal_sources(photo: *const Photo, json: *const c_char) -> *mut c_char {
+    guard(|| {
+        let v = unsafe { &*photo }.heal_sources(&unsafe { settings(json)? });
+        let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        CString::new(s).map_err(|e| e.to_string())
+    })
+    .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// Çıktı pikseli -> ham fotoğraftaki yer (0..1) ya da tersi, yerinde.
+/// # Safety
+/// `photo` açık, `points` 2*n adet f64 olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_locate(photo: *const Photo, json: *const c_char, points: *mut f64, n: usize, to_source: bool) -> bool {
+    guard(|| {
+        let p = unsafe { std::slice::from_raw_parts_mut(points.cast::<[f64; 2]>(), n) };
+        unsafe { &*photo }.locate(&unsafe { settings(json)? }, p, to_source);
+        Ok(())
+    })
+    .is_some()
+}
+
+/// # Safety
+/// `s`, metin döndüren bir ng_ işlevinin sonucu olmalı.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_free_string(s: *mut c_char) {
     if !s.is_null() {

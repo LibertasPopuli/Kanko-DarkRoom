@@ -256,4 +256,20 @@ const en = <String, String>{
   'Orijinal dosyanın üzerine yazılamaz; başka bir ad seç.':
       'The original file cannot be overwritten. Choose another name.',
   'JPEG oluşturulamadı': 'Could not create the JPEG',
+  'Leke': 'Heal',
+  'Leke silme': 'Heal spots',
+  'Lekeden biraz büyük bir fırçayla tıkla ya da üzerini boya.':
+      'Click with a brush slightly larger than the spot, or paint over it.',
+  'Sonucu değiştirmek için silinen yere tıkla.':
+      'To change a result, click the healed area.',
+  'Turuncu daireyi sürükleyerek dokunun alındığı yeri değiştir.':
+      'Drag the orange circle to change where the texture comes from.',
+  'Lekeyi geri getir': 'Restore spot',
+  'Yeri kendisi seçsin': 'Choose source automatically',
+  'İşaretleri göster': 'Show markers',
+  'Silinen: {n}': 'Healed: {n}',
+  'Hepsini geri getir': 'Restore all',
+  'Fırça boyu: Shift ve fare tekerleği · Gezinme: sağ tuş':
+      'Brush size: Shift and mouse wheel · Pan: right button',
+  'Seçili lekeyi geri getir': 'Restore the selected spot',
 };

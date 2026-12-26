@@ -39,6 +39,7 @@ enum Act {
   effects('Efekt', Scope.editor, null),
   lens('Lens', Scope.editor, null),
   crop('Kırp', Scope.editor, Combo(_K.keyR)),
+  heal('Leke', Scope.editor, Combo(_K.keyH)),
   mask('Maske', Scope.editor, Combo(_K.keyM));
 
   const Act(this.label, this.scope, this.initial);
@@ -134,7 +135,7 @@ const ratingKeys = [
 ];
 final _fixed = {
   _K.arrowLeft, _K.arrowRight, _K.arrowUp, _K.arrowDown, //
-  _K.escape, _K.enter, _K.numpadEnter, _K.tab, _K.space,
+  _K.escape, _K.enter, _K.numpadEnter, _K.tab, _K.space, _K.delete,
 };
 final _modifiers = {
   _K.controlLeft, _K.controlRight, _K.shiftLeft, _K.shiftRight, //

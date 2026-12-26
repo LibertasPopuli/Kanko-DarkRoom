@@ -328,6 +328,16 @@ impl Warp {
         [q[0] * m, q[1] * m]
     }
 
+    /// [`Warp::map`]in tersi, yinelemeyle.
+    pub fn unmap(&self, q: [f64; 2]) -> [f64; 2] {
+        let mut p = q;
+        for _ in 0..40 {
+            let m = self.map(p);
+            p = std::array::from_fn(|i| p[i] + (q[i] - m[i]) * 0.8);
+        }
+        p
+    }
+
     /// Çerçevenin hiçbir noktasının fotoğrafın dışına düşmediği en büyük ölçek.
     fn largest(&self, w: f64, h: f64) -> f64 {
         let d = w.hypot(h);

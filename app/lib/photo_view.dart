@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'crop.dart';
 import 'editor.dart';
 import 'engine.dart';
+import 'heal.dart';
 import 'l10n.dart';
 import 'mask.dart';
 
@@ -106,12 +107,70 @@ class _PhotoViewState extends State<PhotoView> {
   // ---- Maske ----
 
   bool get _brushing =>
+      editor.healing ||
       editor.masking && editor.mask != null && editor.tool != MaskTool.shape;
   final _cursor = ValueNotifier<Offset?>(null);
 
   /// Tutulan tutamaç ve tutulan noktanın ona uzaklığı (çıktı pikseli).
   (int, Offset)? _handle;
   bool _painting = false;
+
+  /// Sürüklenen leke: true ise kaynağı.
+  bool? _healDrag;
+
+  /// [at] altındaki leke ve kaynağının mı üstünde olduğu.
+  (int, bool)? _hitHeal(Offset at) {
+    if (!editor.showHeals || editor.showOriginal) return null;
+    final (marks, radii) = editor.healMarks;
+    final p = _toOutput(at), slack = 8 * _dpr / _scale;
+    bool on(List<Offset> path, double r) {
+      final reach = math.max(r, slack);
+      for (var i = 0; i < path.length; i++) {
+        final a = path[i], b = path[math.min(i + 1, path.length - 1)];
+        final d = b - a, q = p - a;
+        final t = d.distanceSquared < 1e-9
+            ? 0.0
+            : ((q.dx * d.dx + q.dy * d.dy) / d.distanceSquared).clamp(0.0, 1.0);
+        if ((q - d * t).distance <= reach) return true;
+      }
+      return false;
+    }
+
+    if (editor.healIndex case final i?) {
+      if (on(marks[i].source, radii[i])) return (i, true);
+    }
+    for (var i = marks.length - 1; i >= 0; i--) {
+      // Büyük bir alanın içindeki küçük leke de silinebilsin.
+      if (editor.healRadius * 2.5 > radii[i] && on(marks[i].path, radii[i])) {
+        return (i, false);
+      }
+    }
+    return null;
+  }
+
+  void _tapHeal(Offset at) {
+    if (_hitHeal(at) case (final i, false)) {
+      return editor.selectHeal(editor.healIndex == i ? null : i);
+    }
+    editor
+      ..beginHeal(_toOutput(at))
+      ..endHeal();
+  }
+
+  bool _startHeal(Offset at) {
+    final hit = _hitHeal(_down);
+    if (hit != null) {
+      editor
+        ..selectHeal(hit.$1)
+        ..grabHeal(_toOutput(_down));
+      _healDrag = hit.$2;
+      return false;
+    }
+    editor
+      ..beginHeal(_toOutput(_down))
+      ..extendHeal(_toOutput(at));
+    return true;
+  }
 
   /// Basılan yer; sürükleme ancak biraz ilerleyince başlamış sayılır.
   Offset _down = Offset.zero;
@@ -168,6 +227,7 @@ class _PhotoViewState extends State<PhotoView> {
         onDoubleTap: _brushing ? null : () => _toggle(_tap),
         onTapUp: _brushing
             ? (d) {
+                if (editor.healing) return _tapHeal(d.localPosition);
                 editor
                   ..beginStroke(_toOutput(d.localPosition))
                   ..endStroke();
@@ -176,6 +236,10 @@ class _PhotoViewState extends State<PhotoView> {
         onScaleStart: (d) {
           _startScale = _scale;
           if (d.pointerCount > 1) return;
+          if (editor.healing) {
+            _painting = _startHeal(d.localFocalPoint);
+            return;
+          }
           _handle = _hit(_down);
           if (_brushing) {
             _painting = true;
@@ -186,18 +250,29 @@ class _PhotoViewState extends State<PhotoView> {
         },
         onScaleEnd: (_) {
           if (_painting) {
-            editor.endStroke();
-          } else if (_handle != null) {
+            editor.healing ? editor.endHeal() : editor.endStroke();
+          } else if (_handle != null || _healDrag != null) {
             editor.endGesture();
           }
           _painting = false;
           _handle = null;
+          _healDrag = null;
         },
         onScaleUpdate: (d) {
           if (editor.cropping) return;
           if (_painting) {
             _cursor.value = d.localFocalPoint;
-            return editor.extendStroke(_toOutput(d.localFocalPoint));
+            final at = _toOutput(d.localFocalPoint);
+            return editor.healing
+                ? editor.extendHeal(at)
+                : editor.extendStroke(at);
+          }
+          if (_healDrag case final source?) {
+            _cursor.value = d.localFocalPoint;
+            return editor.dragHeal(
+              _toOutput(d.localFocalPoint),
+              source: source,
+            );
           }
           if ((_handle, editor.mask) case ((final i, final grab), final m?)) {
             final to = _toOutput(d.localFocalPoint) + grab;
@@ -216,7 +291,9 @@ class _PhotoViewState extends State<PhotoView> {
             if (e is PointerScrollEvent) {
               if (_brushing && HardwareKeyboard.instance.isShiftPressed) {
                 final by = e.scrollDelta.dx + e.scrollDelta.dy;
-                editor.setBrush(size: editor.brushSize - by / 25);
+                editor.healing
+                    ? editor.healSize -= by / 25
+                    : editor.setBrush(size: editor.brushSize - by / 25);
                 return;
               }
               _zoomAt(
@@ -248,6 +325,19 @@ class _PhotoViewState extends State<PhotoView> {
               child: view,
             ),
           ),
+          if (editor.healing && !editor.showOriginal)
+            IgnorePointer(
+              child: ClipRect(
+                child: CustomPaint(
+                  painter: _healPainter(scale / _dpr),
+                  foregroundPainter: BrushCursor(
+                    _cursor,
+                    editor.healRadius * scale / _dpr,
+                    erase: false,
+                  ),
+                ),
+              ),
+            ),
           if (editor.masking && !editor.showOriginal)
             if (editor.mask case final m?)
               IgnorePointer(
@@ -295,6 +385,20 @@ class _PhotoViewState extends State<PhotoView> {
       );
     },
   );
+
+  HealPainter _healPainter(double k) {
+    final (marks, radii) = editor.showHeals
+        ? editor.healMarks
+        : (const <HealMark>[], const <double>[]);
+    List<Offset> place(List<Offset> p) => [for (final q in p) _toScreen(q)];
+    return HealPainter(
+      [for (final m in marks) (path: place(m.path), source: place(m.source))],
+      [for (final r in radii) r * k],
+      editor.healIndex,
+      place(editor.healPath),
+      editor.healRadius * k,
+    );
+  }
 
   void _request(double scale, Offset origin) {
     if (_viewport.isEmpty) return;

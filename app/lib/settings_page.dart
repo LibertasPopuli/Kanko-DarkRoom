@@ -138,6 +138,7 @@ class SettingsPage extends StatelessWidget {
         (tr('Yıldız ver'), '0 – 5'),
         (tr('Fotoğraflar arasında gez'), '← →'),
         (tr('Seçili fotoğrafı aç, kırpma ve maskeyi bitir'), 'Enter'),
+        (tr('Seçili lekeyi geri getir'), 'Delete'),
         (tr('Geri dön'), 'Esc'),
       ])
         ListTile(
