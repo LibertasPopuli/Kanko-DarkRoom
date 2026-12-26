@@ -1,4 +1,4 @@
-package com.negatif.negatif
+package io.github.libertaspopuli.kankodarkroom
 
 import io.flutter.embedding.android.FlutterActivity
 

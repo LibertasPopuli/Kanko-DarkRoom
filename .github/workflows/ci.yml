@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # main'de süren iş sürüm yayımlıyor olabilir; yarıda kesme.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   FLUTTER_VERSION: 3.50.4
@@ -61,11 +62,11 @@ jobs:
             echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
           fi
       - name: Motor testleri
-        if: matrix.name == 'linux'
+        if: matrix.name == 'linux' || matrix.name == 'windows'
         working-directory: engine
         run: cargo test --release --locked
       - name: Uygulama testleri
-        if: matrix.name == 'linux'
+        if: matrix.name == 'linux' || matrix.name == 'windows'
         working-directory: app
         run: |
           flutter analyze
@@ -73,13 +74,73 @@ jobs:
       - name: Derle
         working-directory: app
         run: flutter build ${{ matrix.build }}
+      - name: Kurulum programı
+        if: matrix.name == 'windows'
+        working-directory: app
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $version = (Select-String -Path pubspec.yaml -Pattern '^version: ([\d.]+)').Matches[0].Groups[1].Value
+          & $iscc "/DAppVersion=$version" windows\installer.iss
+          if ($LASTEXITCODE) { throw 'Kurulum programı derlenemedi' }
+      - name: Kurulum ve güncelleme denemesi
+        if: matrix.name == 'windows'
+        working-directory: app
+        shell: pwsh
+        run: ./windows/test_installer.ps1
+      - uses: actions/upload-artifact@v4
+        if: matrix.name == 'windows' && !cancelled()
+        with:
+          name: windows-ekran
+          path: app/build/ekran.png
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: matrix.name == 'windows'
+        with:
+          name: kanko-darkroom-windows-setup
+          path: app/build/installer/KankoDarkRoom-Setup.exe
+          if-no-files-found: error
       # upload-artifact çalıştırma izinlerini ve .app bağlantılarını korumaz.
       - name: Paketle
         if: matrix.name == 'linux' || matrix.name == 'macos'
-        run: tar czf negatif-${{ matrix.name }}.tar.gz -C "${{ matrix.out }}" ${{ matrix.name == 'macos' && 'negatif.app' || '.' }}
+        run: tar czf kanko-darkroom-${{ matrix.name }}.tar.gz -C "${{ matrix.out }}" ${{ matrix.name == 'macos' && 'KankoDarkRoom.app' || '.' }}
       - uses: actions/upload-artifact@v4
         if: matrix.out
         with:
-          name: negatif-${{ matrix.name }}
-          path: ${{ (matrix.name == 'linux' || matrix.name == 'macos') && format('negatif-{0}.tar.gz', matrix.name) || matrix.out }}
+          name: kanko-darkroom-${{ matrix.name }}
+          path: ${{ (matrix.name == 'linux' || matrix.name == 'macos') && format('kanko-darkroom-{0}.tar.gz', matrix.name) || matrix.out }}
           if-no-files-found: error
+
+  # pubspec.yaml'daki sürüm artırılıp main'e yüklenince yeni sürüm yayımlanır;
+  # kurulu uygulamalar güncellemeyi buradan görür.
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Yeni sürüm mü?
+        id: version
+        run: |
+          v=v$(sed -nE 's/^version: ([0-9.]+).*/\1/p' app/pubspec.yaml)
+          echo "tag=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "$v" >/dev/null 2>&1; then echo "$v zaten yayımlanmış"; else echo "new=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.new
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Yayımla
+        if: steps.version.outputs.new
+        # Android APK'sı kalıcı imza anahtarı eklenene kadar yayımlanmaz:
+        # geçici anahtarla imzalanan kurulumlar sonradan güncellenemez.
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" --target "$GITHUB_SHA" \
+            --title "Kanko DarkRoom ${{ steps.version.outputs.tag }}" --generate-notes \
+            dist/KankoDarkRoom-Setup.exe dist/kanko-darkroom-linux.tar.gz dist/kanko-darkroom-macos.tar.gz

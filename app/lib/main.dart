@@ -1,15 +1,20 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'editor.dart';
+import 'updater.dart';
 
 void main(List<String> args) => runApp(NegatifApp(initial: args.firstOrNull));
 
@@ -70,11 +75,21 @@ class EditorPage extends StatefulWidget {
 
 class _EditorPageState extends State<EditorPage> {
   final editor = Editor();
+  final updater = Updater();
+  late final AppLifecycleListener _lifecycle;
 
   @override
   void initState() {
     super.initState();
     editor.addListener(_showError);
+    _lifecycle = AppLifecycleListener(
+      onExitRequested: () async {
+        // Hazır güncelleme, uygulama kapanırken sessizce kurulur.
+        await updater.install(relaunch: false);
+        return AppExitResponse.exit;
+      },
+    );
+    if (kReleaseMode) unawaited(updater.check());
     if (widget.initial case final path?) {
       WidgetsBinding.instance.addPostFrameCallback((_) => editor.open(path));
     }
@@ -82,6 +97,8 @@ class _EditorPageState extends State<EditorPage> {
 
   @override
   void dispose() {
+    _lifecycle.dispose();
+    updater.dispose();
     editor.dispose();
     super.dispose();
   }
@@ -146,6 +163,78 @@ class _EditorPageState extends State<EditorPage> {
     if (await editor.export(path)) _say('Kaydedildi: $path');
   }
 
+  Future<void> _checkUpdates() async {
+    await updater.check();
+    if (!mounted) return;
+    if (updater.status == UpdateStatus.upToDate) {
+      _say('Güncelsin: sürüm ${updater.current}');
+    } else if (updater.status == UpdateStatus.failed) {
+      _say('Güncelleme denetlenemedi. İnternet bağlantını kontrol et.');
+    }
+  }
+
+  Future<void> _applyUpdate() async {
+    if (updater.status == UpdateStatus.available) {
+      await launchUrl(updater.page, mode: LaunchMode.externalApplication);
+      return;
+    }
+    if (editor.busy != null) return;
+    if (editor.edited) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Yeniden başlatılsın mı?'),
+          content: const Text(
+            'Açık fotoğraftaki ayarlar kaybolur. İstersen önce JPEG olarak '
+            'kaydet; güncelleme uygulamayı kapattığında da kurulur.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Vazgeç'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Yeniden başlat'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    if (await updater.install(relaunch: true)) exit(0);
+    _say('Güncelleme başlatılamadı');
+  }
+
+  Widget _updateBar() {
+    final (text, action) = switch (updater.status) {
+      UpdateStatus.ready => (
+        'Sürüm ${updater.latest} hazır. Uygulamayı kapatınca kurulacak.',
+        'Şimdi yeniden başlat',
+      ),
+      UpdateStatus.available => (
+        'Yeni sürüm var: ${updater.latest}',
+        'İndirme sayfası',
+      ),
+      UpdateStatus.downloading => ('Güncelleme indiriliyor…', null),
+      _ => (null, null),
+    };
+    if (text == null) return const SizedBox.shrink();
+    return Material(
+      color: Theme.of(context).colorScheme.surface,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        child: Row(
+          children: [
+            Expanded(child: Text(text)),
+            if (action != null)
+              TextButton(onPressed: _applyUpdate, child: Text(action)),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => CallbackShortcuts(
     bindings: {
@@ -169,6 +258,10 @@ class _EditorPageState extends State<EditorPage> {
                   child: Column(
                     children: [
                       _toolbar(),
+                      ListenableBuilder(
+                        listenable: updater,
+                        builder: (_, _) => _updateBar(),
+                      ),
                       Expanded(child: _viewer()),
                     ],
                   ),
@@ -236,6 +329,17 @@ class _EditorPageState extends State<EditorPage> {
             onPressed: ready ? _export : null,
             icon: const Icon(Icons.save_alt),
           ),
+          // iOS'ta güncelleme yalnızca App Store'dan gelir.
+          if (!Platform.isIOS)
+            PopupMenuButton<void>(
+              tooltip: 'Diğer',
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  onTap: _checkUpdates,
+                  child: const Text('Güncellemeleri denetle'),
+                ),
+              ],
+            ),
         ],
       ),
     );

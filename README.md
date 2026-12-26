@@ -26,6 +26,18 @@ cd Kanko-DarkRoom/app
 flutter run
 ```
 
+## Sürüm çıkarma ve güncelleme
+
+`app/pubspec.yaml` içindeki `version` değerini artırıp (`+` sonrası da artmalı) `main`'e yükle.
+Bütün platformlar başarıyla derlenirse GitHub Releases'te yeni sürüm yayımlanır.
+
+Windows'ta kurulu uygulama güncellemeyi arka planda indirir, SHA-256 özetini doğrular ve
+kapanınca kurar. macOS, Linux ve Android'de indirme sayfasına yönlendirir.
+
+Şunlar asla değişmemeli, yoksa kurulu uygulamalar güncellenemez: uygulama kimliği
+(`io.github.libertaspopuli.kankodarkroom`), `installer.iss` içindeki `AppId` ve kurulum
+dosyasının adı (`KankoDarkRoom-Setup.exe`).
+
 ## Testler
 
 ```bash
