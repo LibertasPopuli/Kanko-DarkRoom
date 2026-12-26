@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'engine.dart';
+import 'l10n.dart';
 import 'library.dart';
 
 final isMobile = Platform.isAndroid || Platform.isIOS;
@@ -82,8 +83,8 @@ class GalleryState extends State<Gallery> {
         return Center(
           child: Text(
             _lib.total == 0
-                ? 'Bu klasörde fotoğraf yok (alt klasörlere bakılmaz).'
-                : 'Bu süzmeye uyan fotoğraf yok.',
+                ? tr('Bu klasörde fotoğraf yok (alt klasörlere bakılmaz).')
+                : tr('Bu süzmeye uyan fotoğraf yok.'),
           ),
         );
       }
@@ -185,10 +186,10 @@ class _TileState extends State<Tile> {
                     children: [
                       Stars(rating: e.rating),
                       if (e.edited)
-                        const Padding(
+                        Padding(
                           padding: EdgeInsets.only(left: 6),
                           child: Tooltip(
-                            message: 'Düzenlendi',
+                            message: tr('Düzenlendi'),
                             child: Icon(
                               Icons.tune,
                               size: 14,
@@ -270,13 +271,13 @@ class Stars extends StatelessWidget {
       children: [
         for (var i = 1; i <= 5; i++)
           button(
-            '$i yıldız ($i)',
+            tr('{n} yıldız', {'n': i}),
             i <= rating ? Icons.star : Icons.star_border,
             i <= rating,
             () => onRate!(rating == i ? 0 : i),
           ),
         button(
-          'Ele (X)',
+          tr('Ele'),
           Icons.block,
           rating < 0,
           () => onRate!(rating < 0 ? 0 : -1),
@@ -392,8 +393,8 @@ class _ExportDialogState extends State<_ExportDialog> {
   Widget build(BuildContext context) => AlertDialog(
     title: Text(
       widget.count == 1
-          ? 'JPEG olarak kaydet'
-          : '${widget.count} fotoğrafı kaydet',
+          ? tr('JPEG olarak kaydet')
+          : tr('{n} fotoğrafı kaydet', {'n': widget.count}),
     ),
     content: SizedBox(
       width: 340,
@@ -403,20 +404,20 @@ class _ExportDialogState extends State<_ExportDialog> {
         children: [
           DropdownButtonFormField<int>(
             initialValue: _edge,
-            decoration: const InputDecoration(labelText: 'Boyut (uzun kenar)'),
-            items: const [
-              DropdownMenuItem(value: 0, child: Text('Özgün boyut')),
+            decoration: InputDecoration(labelText: tr('Boyut (uzun kenar)')),
+            items: [
+              DropdownMenuItem(value: 0, child: Text(tr('Özgün boyut'))),
               DropdownMenuItem(value: 3840, child: Text('3840 px (4K)')),
               DropdownMenuItem(value: 2048, child: Text('2048 px (web)')),
               DropdownMenuItem(
                 value: 1080,
-                child: Text('1080 px (sosyal medya)'),
+                child: Text(tr('1080 px (sosyal medya)')),
               ),
             ],
             onChanged: (v) => setState(() => _edge = v!),
           ),
           const SizedBox(height: 16),
-          Text('Kalite: $_quality'),
+          Text(tr('Kalite: {n}', {'n': _quality})),
           Slider(
             min: 60,
             max: 100,
@@ -428,7 +429,7 @@ class _ExportDialogState extends State<_ExportDialog> {
             contentPadding: EdgeInsets.zero,
             value: _strip,
             onChanged: (v) => setState(() => _strip = v!),
-            title: const Text('Konum bilgisini sil'),
+            title: Text(tr('Konum bilgisini sil')),
           ),
         ],
       ),
@@ -436,7 +437,7 @@ class _ExportDialogState extends State<_ExportDialog> {
     actions: [
       TextButton(
         onPressed: () => Navigator.pop(context),
-        child: const Text('Vazgeç'),
+        child: Text(tr('Vazgeç')),
       ),
       FilledButton(
         autofocus: true,
@@ -448,7 +449,7 @@ class _ExportDialogState extends State<_ExportDialog> {
             stripLocation: _strip,
           ),
         ),
-        child: const Text('Kaydet'),
+        child: Text(tr('Kaydet')),
       ),
     ],
   );

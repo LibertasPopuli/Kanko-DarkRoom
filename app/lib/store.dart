@@ -27,7 +27,8 @@ typedef EditChange = ({
 
 /// Metni yarıda kesilme riski olmadan yazar: önce yanına, sonra yerine.
 Future<void> writeAtomic(File f, String text) async {
-  final tmp = File('${f.path}.tmp');
+  // İkinci bir pencere aynı anda aynı dosyayı yazabilir.
+  final tmp = File('${f.path}.$pid.tmp');
   await tmp.writeAsString(text, flush: true);
   await tmp.rename(f.path);
 }

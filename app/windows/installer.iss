@@ -28,6 +28,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 
+; Dil her kurulumda sorulur; uygulama da seçilen dille açılır (language.txt).
 [Languages]
 Name: "tr"; MessagesFile: "compiler:Languages\Turkish.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
@@ -41,6 +42,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "..\build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+
+[UninstallDelete]
+Type: files; Name: "{app}\language.txt"
 
 [Icons]
 Name: "{autoprograms}\Kanko DarkRoom"; Filename: "{app}\{#Exe}"
@@ -76,4 +80,13 @@ begin
   end else
     while Result and CheckForMutexes(RunningMutex) do
       Result := MsgBox(CustomMessage('Running'), mbError, MB_OKCANCEL) = IDOK;
+end;
+
+// Seçilen dili uygulamaya bırakır; uygulama ilk açılışta okuyup siler.
+// Sessiz güncelleme kullanıcının uygulamadaki seçimine dokunmaz.
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and
+     (not WizardSilent or (ExpandConstant('{param:LANG|}') <> '')) then
+    SaveStringToFile(ExpandConstant('{app}\language.txt'), ActiveLanguage, False);
 end;

@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 
 import 'crop.dart';
 import 'engine.dart';
+import 'l10n.dart';
 import 'mask.dart';
 import 'store.dart';
 
@@ -42,7 +43,7 @@ const tint = Control('tint', 'Ton', -150, 150);
 const angle = Control('angle', 'Ufuk düzeltme', -45, 45, digits: 1);
 
 const whiteBalance = [temp, tint];
-const light = [
+const lightControls = [
   Control('exposure', 'Pozlama', -5, 5, digits: 2),
   Control('contrast', 'Kontrast', -100, 100),
   Control('highlights', 'Açık bölgeler', -100, 100),
@@ -50,28 +51,30 @@ const light = [
   Control('whites', 'Beyazlar', -100, 100),
   Control('blacks', 'Siyahlar', -100, 100),
 ];
-const colour = [
+const colourControls = [
   Control('vibrance', 'Canlılık', -100, 100),
   Control('saturation', 'Doygunluk', -100, 100),
 ];
-const presence = [
+const effectControls = [
   Control('texture', 'Doku', -100, 100),
   Control('clarity', 'Berraklık', -100, 100),
   Control('dehaze', 'Pus giderme', -100, 100),
+  Control('vignette', 'Vinyet', -100, 100),
+  Control('grain', 'Film greni', 0, 100),
 ];
-const detail = [
+const effectFine = [
+  Control('vignetteMid', 'Vinyet orta noktası', 0, 100, initial: 50),
+  Control('vignetteFeather', 'Vinyet yumuşaklığı', 0, 100, initial: 50),
+  Control('grainSize', 'Gren boyu', 0, 100, initial: 50),
+];
+const detailControls = [
   Control('sharpen', 'Keskinlik', 0, 100),
-  Control('sharpenRadius', 'Keskinlik yarıçapı', 0.5, 2, digits: 1, initial: 1),
-  Control('sharpenMask', 'Yalnızca kenarlar', 0, 100),
   Control('noiseLuma', 'Kumlanma azaltma', 0, 100),
   Control('noiseColor', 'Renkli kumlanma azaltma', 0, 100),
 ];
-const effects = [
-  Control('vignette', 'Vinyet', -100, 100),
-  Control('vignetteMid', 'Vinyet orta noktası', 0, 100, initial: 50),
-  Control('vignetteFeather', 'Vinyet yumuşaklığı', 0, 100, initial: 50),
-  Control('grain', 'Film greni', 0, 100),
-  Control('grainSize', 'Gren boyu', 0, 100, initial: 50),
+const sharpenFine = [
+  Control('sharpenRadius', 'Keskinlik yarıçapı', 0.5, 2, digits: 1, initial: 1),
+  Control('sharpenMask', 'Yalnızca kenarlar', 0, 100),
 ];
 const lensManual = [
   Control('lensDistortion', 'Eğrilik (fıçı / yastık)', -100, 100),
@@ -88,7 +91,7 @@ const lensKeys = [
   'perspectiveX',
 ];
 const gradeMix = [
-  Control('gradeBlend', 'Geçiş', 0, 100, initial: 50),
+  Control('gradeBlend', 'Geçiş#blend', 0, 100, initial: 50),
   Control('gradeBalance', 'Denge', -100, 100),
 ];
 const gradeKeys = [
@@ -121,7 +124,12 @@ const _frame = {..._geometry, ...lensKeys};
 /// Fotoğrafın kendisine özgü olan, görünüm uygulanınca değişmeyen alanlar.
 const _perPhoto = {'temp', 'tint', 'exposure'};
 final _look = {
-  for (final c in [...light, ...presence, ...colour, ...effects])
+  for (final c in [
+    ...lightControls,
+    ...colourControls,
+    ...effectControls,
+    ...effectFine,
+  ])
     if (!_perPhoto.contains(c.key)) c.key,
   'curve', 'hue', 'sat', 'lum', //
   ...gradeKeys,
@@ -649,7 +657,7 @@ class Editor extends ChangeNotifier {
       _saving = _store
           .update(key, p.path, settings: settings, source: this)
           .catchError((Object e) {
-            error = 'Ayarlar kaydedilemedi: $e';
+            error = tr('Ayarlar kaydedilemedi: {e}', {'e': e});
             if (!_disposed) notifyListeners();
           });
     }
@@ -690,7 +698,7 @@ class Editor extends ChangeNotifier {
   Future<void> open(String path) async {
     if (busy != null) return;
     opening = path;
-    await _task('Fotoğraf açılıyor…', () => _open(path));
+    await _task(tr('Fotoğraf açılıyor…'), () => _open(path));
     opening = null;
   }
 
@@ -723,7 +731,7 @@ class Editor extends ChangeNotifier {
     String path, [
     ExportOptions options = const ExportOptions(),
   ]) => _task(
-    'Kaydediliyor…',
+    tr('Kaydediliyor…'),
     () => photo!.exportJpeg(settings, path, options: options),
   );
 

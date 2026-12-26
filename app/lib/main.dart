@@ -14,47 +14,81 @@ import 'package:url_launcher/url_launcher.dart';
 import 'editor.dart';
 import 'engine.dart';
 import 'gallery.dart';
+import 'l10n.dart';
 import 'library.dart';
 import 'panel.dart';
 import 'photo_view.dart';
 import 'prefs.dart';
 import 'presets.dart';
+import 'settings_page.dart';
+import 'shortcuts.dart';
 import 'store.dart';
 import 'updater.dart';
 
-void main(List<String> args) => runApp(NegatifApp(initial: args.firstOrNull));
+Future<void> main(List<String> args) async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final prefs = Prefs();
+  await prefs.load(
+    installed: Platform.isWindows
+        ? File(p.join(p.dirname(Platform.resolvedExecutable), 'language.txt'))
+        : null,
+  );
+  runApp(NegatifApp(prefs: prefs, initial: args.firstOrNull));
+}
 
 class NegatifApp extends StatelessWidget {
-  const NegatifApp({super.key, this.initial});
+  const NegatifApp({super.key, required this.prefs, this.initial});
+  final Prefs prefs;
 
   /// Komut satırından verilen fotoğraf ("birlikte aç" için).
   final String? initial;
 
+  static const _accent = Color(0xFFE8A04A);
+
   @override
-  Widget build(BuildContext context) => MaterialApp(
-    title: 'Kanko DarkRoom',
-    debugShowCheckedModeBanner: false,
-    theme: ThemeData(
-      colorScheme: const ColorScheme.dark(
-        primary: Color(0xFFE8A657),
-        secondaryContainer: Color(0xFF5A4326),
-        onSecondaryContainer: Color(0xFFFFE3C2),
-        surface: Color(0xFF1C1C1C),
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: prefs,
+    builder: (context, _) => MaterialApp(
+      title: 'Kanko DarkRoom',
+      debugShowCheckedModeBanner: false,
+      locale: Locale(language),
+      supportedLocales: [for (final l in languages.keys) Locale(l)],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      theme: ThemeData(
+        colorScheme: const ColorScheme.dark(
+          primary: _accent,
+          onPrimary: Color(0xFF1B1409),
+          secondaryContainer: Color(0xFF3A2C1B),
+          onSecondaryContainer: Color(0xFFFFDDB0),
+          surface: Color(0xFF1B1B1B),
+          outline: Color(0xFF4A4A4A),
+          outlineVariant: Color(0xFF3A3A3A),
+        ),
+        // Renk algısını etkilememesi için nötr gri.
+        scaffoldBackgroundColor: const Color(0xFF131313),
+        sliderTheme: const SliderThemeData(
+          trackHeight: 3,
+          thumbColor: Color(0xFFF2F0ED),
+          activeTrackColor: _accent,
+          inactiveTrackColor: Color(0xFF3B3B3B),
+          thumbShape: RoundSliderThumbShape(enabledThumbRadius: 7.5),
+          overlayShape: RoundSliderOverlayShape(overlayRadius: 15),
+        ),
+        iconButtonTheme: const IconButtonThemeData(
+          style: ButtonStyle(
+            visualDensity: VisualDensity.compact,
+            iconSize: WidgetStatePropertyAll(22),
+          ),
+        ),
       ),
-      // Renk algısını etkilememesi için nötr gri.
-      scaffoldBackgroundColor: const Color(0xFF121212),
-      sliderTheme: const SliderThemeData(
-        trackHeight: 2,
-        thumbShape: RoundSliderThumbShape(enabledThumbRadius: 7),
-        overlayShape: RoundSliderOverlayShape(overlayRadius: 14),
-      ),
+      home: EditorPage(prefs: prefs, initial: initial),
     ),
-    home: EditorPage(initial: initial),
   );
 }
 
 class EditorPage extends StatefulWidget {
-  const EditorPage({super.key, this.initial});
+  const EditorPage({super.key, required this.prefs, this.initial});
+  final Prefs prefs;
   final String? initial;
   @override
   State<EditorPage> createState() => _EditorPageState();
@@ -64,8 +98,14 @@ class _EditorPageState extends State<EditorPage> {
   final _store = EditStore();
   late final library = Library(_store);
   late final editor = Editor(store: _store, onLeave: library.updateThumb);
-  final prefs = Prefs();
+  Prefs get prefs => widget.prefs;
+  KeyMap get keys => prefs.shortcuts;
+  final _focus = FocusNode();
   final _grid = GlobalKey<GalleryState>();
+
+  /// Kırpma ve maske dışındaki son araç; o ikisini [editor] bilir.
+  Tool _tool = Tool.light;
+  Sub? _sub;
 
   /// Galeri mi, düzenleyici mi görünüyor?
   bool _browsing = false;
@@ -91,8 +131,6 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   Future<void> _start() async {
-    await prefs.load();
-    if (!mounted) return;
     if (widget.initial case final path?) return _openFile(path);
     final last = prefs.lastFolder;
     if (last == null || isMobile || !await Directory(last).exists()) return;
@@ -108,6 +146,7 @@ class _EditorPageState extends State<EditorPage> {
     library.dispose();
     updater.dispose();
     editor.dispose();
+    _focus.dispose();
     super.dispose();
   }
 
@@ -138,7 +177,11 @@ class _EditorPageState extends State<EditorPage> {
       await editor.leave();
       await library.openFolder(dir);
     } on FileSystemException catch (e) {
-      if (!quiet) _say('Klasör açılamadı: ${e.osError?.message ?? e.message}');
+      if (!quiet) {
+        _say(
+          tr('Klasör açılamadı: {e}', {'e': e.osError?.message ?? e.message}),
+        );
+      }
       return;
     }
     prefs.lastFolder = dir;
@@ -154,7 +197,7 @@ class _EditorPageState extends State<EditorPage> {
         // Android RAW uzantılarını tanımadığı için orada tüm dosyalar gösterilir.
         if (!Platform.isAndroid)
           XTypeGroup(
-            label: 'Fotoğraflar',
+            label: tr('Fotoğraflar'),
             extensions: [...exts, ...exts.map((e) => e.toUpperCase())],
             uniformTypeIdentifiers: const ['public.image'],
           ),
@@ -237,10 +280,10 @@ class _EditorPageState extends State<EditorPage> {
     ScaffoldMessenger.of(context).clearSnackBars();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('${undo.length} fotoğraf: $done'),
+        content: Text('$done (${undo.length})'),
         persist: false,
         action: SnackBarAction(
-          label: 'Geri al',
+          label: tr('Geri al'),
           onPressed: () => library.undo(undo),
         ),
       ),
@@ -267,7 +310,7 @@ class _EditorPageState extends State<EditorPage> {
         ? (await getTemporaryDirectory()).path
         : await getDirectoryPath(
             initialDirectory: library.folder,
-            confirmButtonText: 'Buraya kaydet',
+            confirmButtonText: tr('Buraya kaydet'),
           );
     if (dir == null) return;
     await editor.flush();
@@ -285,12 +328,13 @@ class _EditorPageState extends State<EditorPage> {
               }
             },
     );
-    final where = isMobile ? 'galeriye' : dir;
+    final where = isMobile ? tr('galeri') : dir;
     _say(
       [
-        '${r.saved} fotoğraf kaydedildi: $where',
-        if (r.cancelled) 'Gerisi iptal edildi.',
-        if (r.failed.isNotEmpty) 'Kaydedilemeyen: ${r.failed.join(', ')}',
+        tr('Kaydedilen fotoğraf: {n} ({yer})', {'n': r.saved, 'yer': where}),
+        if (r.cancelled) tr('Gerisi iptal edildi.'),
+        if (r.failed.isNotEmpty)
+          tr('Kaydedilemeyen: {ad}', {'ad': r.failed.join(', ')}),
       ].join('\n'),
     );
   }
@@ -307,9 +351,9 @@ class _EditorPageState extends State<EditorPage> {
       if (!await editor.export(tmp, options)) return;
       try {
         await Gal.putImage(tmp);
-        _say('Galeriye kaydedildi');
+        _say(tr('Galeriye kaydedildi'));
       } on GalException catch (e) {
-        _say('Galeriye kaydedilemedi: ${e.type.message}');
+        _say(tr('Galeriye kaydedilemedi: {e}', {'e': e.type.message}));
       } finally {
         await File(tmp).delete();
       }
@@ -328,16 +372,8 @@ class _EditorPageState extends State<EditorPage> {
     );
     if (to == null) return;
     final path = p.extension(to.path).isEmpty ? '${to.path}.jpg' : to.path;
-    if (await editor.export(path, options)) _say('Kaydedildi: $path');
-  }
-
-  Future<void> _checkUpdates() async {
-    await updater.check();
-    if (!mounted) return;
-    if (updater.status == UpdateStatus.upToDate) {
-      _say('Güncelsin: sürüm ${updater.current}');
-    } else if (updater.status == UpdateStatus.failed) {
-      _say('Güncelleme denetlenemedi. İnternet bağlantını kontrol et.');
+    if (await editor.export(path, options)) {
+      _say(tr('Kaydedildi: {yer}', {'yer': path}));
     }
   }
 
@@ -349,20 +385,22 @@ class _EditorPageState extends State<EditorPage> {
     if (editor.busy != null || library.progress != null) return;
     await editor.leave();
     if (await updater.install(relaunch: true)) exit(0);
-    _say('Güncelleme başlatılamadı');
+    _say(tr('Güncelleme başlatılamadı'));
   }
 
   Widget _updateBar() {
     final (text, action) = switch (updater.status) {
       UpdateStatus.ready => (
-        'Sürüm ${updater.latest} hazır. Uygulamayı kapatınca kurulacak.',
-        'Şimdi yeniden başlat',
+        tr('Sürüm {n} hazır. Uygulamayı kapatınca kurulacak.', {
+          'n': updater.latest ?? '',
+        }),
+        tr('Şimdi yeniden başlat'),
       ),
       UpdateStatus.available => (
-        'Yeni sürüm var: ${updater.latest}',
-        'İndirme sayfası',
+        tr('Yeni sürüm var: {n}', {'n': updater.latest ?? ''}),
+        tr('İndirme sayfası'),
       ),
-      UpdateStatus.downloading => ('Güncelleme indiriliyor…', null),
+      UpdateStatus.downloading => (tr('Güncelleme indiriliyor…'), null),
       _ => (null, null),
     };
     if (text == null) return const SizedBox.shrink();
@@ -384,13 +422,15 @@ class _EditorPageState extends State<EditorPage> {
   void _copy() {
     if (!editor.ready || _browsing) return;
     editor.copySettings();
-    _say('Ayarlar kopyalandı');
+    _say(tr('Ayarlar kopyalandı'));
   }
 
   void _paste() {
     if (!editor.canPaste) return;
     _browsing
-        ? unawaited(_applyToSelected('ayarlar yapıştırıldı', editor.withCopied))
+        ? unawaited(
+            _applyToSelected(tr('Ayarlar yapıştırıldı'), editor.withCopied),
+          )
         : editor.pasteSettings();
   }
 
@@ -398,9 +438,72 @@ class _EditorPageState extends State<EditorPage> {
     ..cropping = false
     ..masking = false;
 
+  // ---- Araçlar ----
+
+  Tool get _active => editor.cropping
+      ? Tool.crop
+      : editor.masking
+      ? Tool.mask
+      : _tool;
+
+  void _select(Tool t) {
+    if (!editor.ready) return;
+    // Değişen panelle birlikte odak kaybolmasın, kısayollar çalışsın.
+    _focus.requestFocus();
+    setState(() => _sub = null);
+    switch (t) {
+      case Tool.crop:
+        editor.cropping = true;
+      case Tool.mask:
+        editor.masking = true;
+      default:
+        _endMode();
+        setState(() => _tool = t);
+    }
+  }
+
+  /// Kısayol: kırpma ve maske aynı tuşla kapanır.
+  void _toggleTool(Tool t) => _active == t && (t == Tool.crop || t == Tool.mask)
+      ? _endMode()
+      : _select(t);
+
+  void _compare() {
+    if (editor.ready && !editor.cropping) {
+      editor.showOriginal = !editor.showOriginal;
+    }
+  }
+
+  void _openSettings() => Navigator.push(
+    context,
+    MaterialPageRoute<void>(
+      builder: (_) => SettingsPage(
+        prefs: prefs,
+        updater: updater,
+        editor: editor,
+        onUpdate: _applyUpdate,
+      ),
+    ),
+  );
+
+  void _run(Act a) => switch (a) {
+    Act.openFolder => isMobile ? null : _pickFolder(),
+    Act.openFiles => _pickFiles(),
+    Act.save => _export(),
+    Act.copy => _copy(),
+    Act.paste => _paste(),
+    Act.reject => _rate(-1),
+    Act.selectAll => library.selectAll(),
+    Act.undo => editor.undo(),
+    Act.redo => editor.redo(),
+    Act.gallery => _browse(),
+    Act.compare => _compare(),
+    Act.strip => prefs.strip = !prefs.strip,
+    _ => _toggleTool(Tool.values.firstWhere((t) => t.act == a)),
+  };
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([editor, library, presets]),
+    listenable: Listenable.merge([editor, library, presets, prefs]),
     // Android'in geri tuşu düzenleyiciden galeriye döner.
     builder: (context, _) => PopScope(
       canPop: _browsing || !library.isOpen,
@@ -411,254 +514,304 @@ class _EditorPageState extends State<EditorPage> {
     ),
   );
 
-  Widget _page(BuildContext context) => CallbackShortcuts(
-    bindings: {
-      for (final meta in [true, false]) ...{
-        for (final (key, shift, action) in [
-          (LogicalKeyboardKey.keyO, false, _pickFiles),
-          (LogicalKeyboardKey.keyO, true, _pickFolder),
-          (LogicalKeyboardKey.keyE, false, _export),
-          (LogicalKeyboardKey.keyV, true, _paste),
-          if (_browsing)
-            (LogicalKeyboardKey.keyA, false, library.selectAll)
-          else ...[
-            (LogicalKeyboardKey.keyZ, false, editor.undo),
-            (LogicalKeyboardKey.keyZ, true, editor.redo),
-            (LogicalKeyboardKey.keyY, false, editor.redo),
-            (LogicalKeyboardKey.keyC, true, _copy),
-          ],
-        ])
-          SingleActivator(key, meta: meta, control: !meta, shift: shift):
-              action,
+  Map<ShortcutActivator, VoidCallback> get _bindings => {
+    // Yaygın ikinci tuş; kullanıcı başka işe atadıysa aşağıda ezilir.
+    if (!_browsing)
+      const Combo(
+        LogicalKeyboardKey.keyZ,
+        ctrl: true,
+        shift: true,
+      ).activator(repeat: true): editor.redo,
+    for (final a in Act.values)
+      if (a.scope != (_browsing ? Scope.editor : Scope.gallery))
+        if (keys[a] case final c?)
+          c.activator(repeat: a == Act.undo || a == Act.redo): () => _run(a),
+    for (final (i, both) in ratingKeys.indexed)
+      for (final k in both) SingleActivator(k): () => _rate(i),
+    if (_browsing) ...{
+      const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
+          _grid.currentState?.move(-1, 0),
+      const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
+          _grid.currentState?.move(1, 0),
+      const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+          _grid.currentState?.move(0, -1),
+      const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+          _grid.currentState?.move(0, 1),
+      const SingleActivator(LogicalKeyboardKey.escape): library.clearSelection,
+      const SingleActivator(LogicalKeyboardKey.enter): () {
+        if (_targets.firstOrNull case final e?) unawaited(_edit(e.path));
       },
-      for (final (i, (a, b)) in const [
-        (LogicalKeyboardKey.digit0, LogicalKeyboardKey.numpad0),
-        (LogicalKeyboardKey.digit1, LogicalKeyboardKey.numpad1),
-        (LogicalKeyboardKey.digit2, LogicalKeyboardKey.numpad2),
-        (LogicalKeyboardKey.digit3, LogicalKeyboardKey.numpad3),
-        (LogicalKeyboardKey.digit4, LogicalKeyboardKey.numpad4),
-        (LogicalKeyboardKey.digit5, LogicalKeyboardKey.numpad5),
-      ].indexed) ...{
-        SingleActivator(a): () => _rate(i),
-        SingleActivator(b): () => _rate(i),
-      },
-      const SingleActivator(LogicalKeyboardKey.keyX): () => _rate(-1),
-      if (_browsing) ...{
-        const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
-            _grid.currentState?.move(-1, 0),
-        const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
-            _grid.currentState?.move(1, 0),
-        const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
-            _grid.currentState?.move(0, -1),
-        const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
-            _grid.currentState?.move(0, 1),
-        const SingleActivator(LogicalKeyboardKey.escape):
-            library.clearSelection,
-        const SingleActivator(LogicalKeyboardKey.enter): () {
-          if (_targets.firstOrNull case final e?) unawaited(_edit(e.path));
-        },
-      } else ...{
-        const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _step(-1),
-        const SingleActivator(LogicalKeyboardKey.arrowRight): () => _step(1),
-        const SingleActivator(LogicalKeyboardKey.keyG): _browse,
-        const SingleActivator(LogicalKeyboardKey.keyR): () =>
-            editor.cropping = !editor.cropping,
-        const SingleActivator(LogicalKeyboardKey.keyM): () =>
-            editor.masking = !editor.masking,
-        const SingleActivator(LogicalKeyboardKey.escape):
-            editor.cropping || editor.masking ? _endMode : _browse,
-        if (editor.cropping || editor.masking)
-          const SingleActivator(LogicalKeyboardKey.enter): _endMode,
-      },
+    } else ...{
+      const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _step(-1),
+      const SingleActivator(LogicalKeyboardKey.arrowRight): () => _step(1),
+      const SingleActivator(LogicalKeyboardKey.escape):
+          editor.cropping || editor.masking ? _endMode : _browse,
+      if (editor.cropping || editor.masking)
+        const SingleActivator(LogicalKeyboardKey.enter): _endMode,
     },
+  };
+
+  Widget _page(BuildContext context) => CallbackShortcuts(
+    bindings: _bindings,
     child: Focus(
+      focusNode: _focus,
       autofocus: true,
       child: Scaffold(
         body: SafeArea(
           child: LayoutBuilder(
-            builder: (context, box) {
-              final wide = box.maxWidth > 720;
-              final updates = ListenableBuilder(
-                listenable: updater,
-                builder: (_, _) => _updateBar(),
-              );
-              if (_browsing) {
-                return Column(
-                  children: [
-                    _galleryBar(wide),
-                    updates,
-                    Expanded(
-                      child: Gallery(
-                        key: _grid,
-                        library: library,
-                        onOpen: (e) => _edit(e.path),
-                      ),
-                    ),
-                    if (library.progress case final j?)
-                      _progress(j)
-                    else if (library.selected.isNotEmpty)
-                      _selectionBar(),
-                  ],
-                );
-              }
-              final view = Expanded(
-                child: Column(
-                  children: [
-                    _toolbar(),
-                    updates,
-                    Expanded(child: _viewer()),
-                    if (wide &&
-                        library.total > 1 &&
-                        !editor.cropping &&
-                        editor.photo != null)
-                      Filmstrip(
-                        library: library,
-                        current: editor.photo!.path,
-                        onOpen: (e) => _edit(e.path),
-                      ),
-                  ],
-                ),
-              );
-              if (editor.photo == null) return Row(children: [view]);
-              final panel = Material(
-                color: Theme.of(context).colorScheme.surface,
-                child: editor.cropping
-                    ? CropPanel(editor: editor)
-                    : editor.masking
-                    ? MaskPanel(editor: editor)
-                    : Panel(editor: editor, presets: presets),
-              );
-              return wide
-                  ? Row(
-                      children: [
-                        view,
-                        SizedBox(width: 300, child: panel),
-                      ],
-                    )
-                  : Column(
-                      children: [
-                        view,
-                        SizedBox(height: box.maxHeight * 0.42, child: panel),
-                      ],
-                    );
-            },
+            builder: (context, box) => _browsing
+                ? _galleryPage(box.maxWidth >= 600)
+                : _editorPage(box),
           ),
         ),
       ),
     ),
   );
 
-  Widget _galleryBar(bool wide) {
-    final n = library.visible.length;
-    return IconButtonTheme(
-      data: const IconButtonThemeData(
-        style: ButtonStyle(visualDensity: VisualDensity.compact),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(8),
-        child: Row(
-          children: [
-            _openMenu(),
-            Expanded(
-              child: Text(
-                '${library.folder == null ? 'Seçilenler' : p.basename(library.folder!)}'
-                '  ·  ${n == library.total ? '$n' : '$n / ${library.total}'}',
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-            PopupMenuButton<int>(
-              tooltip: 'Yıldıza göre süz',
-              initialValue: library.minRating,
-              onSelected: (v) => library.minRating = v,
-              icon: Icon(
-                library.minRating == 0
-                    ? Icons.filter_alt_outlined
-                    : Icons.filter_alt,
-                color: library.minRating == 0
-                    ? null
-                    : Theme.of(context).colorScheme.primary,
-              ),
-              itemBuilder: (_) => [
-                const PopupMenuItem(value: 0, child: Text('Elenenler dışında')),
-                for (var i = 1; i <= 5; i++)
-                  PopupMenuItem(
-                    value: i,
-                    child: Row(
-                      children: [
-                        Stars(rating: i, size: 18),
-                        if (i < 5) const Text('  ve üstü'),
-                      ],
-                    ),
-                  ),
-                const PopupMenuItem(
-                  value: -1,
-                  child: Text('Yalnızca elenenler'),
-                ),
-              ],
-            ),
-            PopupMenuButton<SortBy>(
-              tooltip: 'Sırala',
-              initialValue: library.sort,
-              onSelected: (v) => library.sort = v,
-              icon: const Icon(Icons.sort),
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: SortBy.name, child: Text('Ada göre')),
-                PopupMenuItem(value: SortBy.date, child: Text('Tarihe göre')),
-              ],
-            ),
-            IconButton(
-              tooltip: library.selected.isEmpty
-                  ? 'Hepsini kaydet (Ctrl+E)'
-                  : 'Seçilenleri kaydet (Ctrl+E)',
-              onPressed: n > 0 && library.progress == null
-                  ? _exportSelected
-                  : null,
-              icon: const Icon(Icons.save_alt),
-            ),
-            PopupMenuButton<void>(
-              tooltip: 'Diğer',
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  onTap: library.selectAll,
-                  child: const Text('Tümünü seç (Ctrl+A)'),
-                ),
-                if (library.folder != null)
-                  PopupMenuItem(
-                    onTap: () => _openFolder(library.folder!),
-                    child: const Text('Klasörü yenile'),
-                  ),
-                if (!Platform.isIOS)
-                  PopupMenuItem(
-                    onTap: _checkUpdates,
-                    child: const Text('Güncellemeleri denetle'),
-                  ),
-              ],
-            ),
-          ],
+  Widget _updates() =>
+      ListenableBuilder(listenable: updater, builder: (_, _) => _updateBar());
+
+  Widget _galleryPage(bool roomy) => Column(
+    children: [
+      _galleryBar(roomy),
+      _updates(),
+      Expanded(
+        child: Gallery(
+          key: _grid,
+          library: library,
+          onOpen: (e) => _edit(e.path),
         ),
+      ),
+      if (library.progress case final j?)
+        _progress(j)
+      else if (library.selected.isNotEmpty)
+        _selectionBar(),
+    ],
+  );
+
+  /// Yatayda araçlar sağda; dikeyde fotoğrafın altında.
+  Widget _editorPage(BoxConstraints box) {
+    final side = box.maxWidth > box.maxHeight;
+    final roomy = box.maxWidth >= 600;
+    final photo = editor.photo;
+    final view = Expanded(
+      child: Column(
+        children: [
+          _toolbar(side ? box.maxWidth >= 900 : roomy),
+          _updates(),
+          Expanded(child: _viewer()),
+          if (prefs.strip &&
+              roomy &&
+              box.maxHeight >= 500 &&
+              library.total > 1 &&
+              !editor.cropping &&
+              photo != null)
+            Filmstrip(
+              library: library,
+              current: photo.path,
+              onOpen: (e) => _edit(e.path),
+            ),
+        ],
+      ),
+    );
+    if (photo == null) return Row(children: [view]);
+    final surface = Theme.of(context).colorScheme.surface;
+    final tools = Material(
+      color: surface,
+      child: ToolBarStrip(
+        editor: editor,
+        shortcuts: keys,
+        selected: _active,
+        onSelect: _select,
+        axis: side ? Axis.vertical : Axis.horizontal,
+        labels: !side || box.maxHeight >= 560,
+      ),
+    );
+    final panel = Material(
+      color: surface,
+      child: switch (_active) {
+        Tool.crop => CropPanel(editor: editor),
+        Tool.mask => MaskPanel(editor: editor),
+        _ => Panel(
+          editor: editor,
+          presets: presets,
+          tool: _active,
+          sub: _sub,
+          onSub: (s) {
+            _focus.requestFocus();
+            setState(() => _sub = s);
+          },
+          histogram: prefs.histogram,
+          below: !side,
+          columns: !side && roomy ? 2 : 1,
+        ),
+      },
+    );
+    if (side) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          view,
+          SizedBox(width: box.maxWidth < 900 ? 260 : 300, child: panel),
+          tools,
+        ],
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        view,
+        if (roomy) tools,
+        SizedBox(
+          height: roomy
+              ? (box.maxHeight * 0.3).clamp(200, 330)
+              : (box.maxHeight * 0.36).clamp(160, 320),
+          child: panel,
+        ),
+        if (!roomy) tools,
+      ],
+    );
+  }
+
+  Widget _title(String text) => Expanded(
+    child: Text(
+      text,
+      overflow: TextOverflow.ellipsis,
+      style: const TextStyle(color: Colors.white60),
+    ),
+  );
+
+  Widget _saveButton(String tip, VoidCallback? onPressed) => Padding(
+    padding: const EdgeInsets.only(left: 8),
+    child: Tooltip(
+      message: tip,
+      child: FilledButton(
+        style: FilledButton.styleFrom(
+          visualDensity: VisualDensity.compact,
+          padding: const EdgeInsets.symmetric(horizontal: 18),
+        ),
+        onPressed: onPressed,
+        child: Text(tr('Kaydet')),
+      ),
+    ),
+  );
+
+  PopupMenuItem<void> _item(
+    String label,
+    VoidCallback onTap, {
+    bool enabled = true,
+    Act? act,
+  }) => PopupMenuItem(
+    enabled: enabled,
+    onTap: onTap,
+    child: Row(
+      children: [
+        Expanded(child: Text(label)),
+        if (act != null && keys[act] != null && !isMobile)
+          Padding(
+            padding: const EdgeInsets.only(left: 24),
+            child: Text(
+              '${keys[act]}',
+              style: const TextStyle(fontSize: 12, color: Colors.white38),
+            ),
+          ),
+      ],
+    ),
+  );
+
+  Widget _settingsButton() => IconButton(
+    tooltip: tr('Ayarlar'),
+    onPressed: _openSettings,
+    icon: const Icon(Icons.settings_outlined),
+  );
+
+  Widget _galleryBar(bool roomy) {
+    final n = library.visible.length;
+    final name = library.folder == null
+        ? tr('Seçilenler')
+        : p.basename(library.folder!);
+    return Padding(
+      padding: const EdgeInsets.all(10),
+      child: Row(
+        children: [
+          _openMenu(),
+          const SizedBox(width: 8),
+          _title(
+            '$name  ·  ${n == library.total ? n : '$n / ${library.total}'}',
+          ),
+          PopupMenuButton<int>(
+            tooltip: tr('Yıldıza göre süz'),
+            initialValue: library.minRating,
+            onSelected: (v) => library.minRating = v,
+            icon: Icon(
+              library.minRating == 0
+                  ? Icons.filter_alt_outlined
+                  : Icons.filter_alt,
+              color: library.minRating == 0
+                  ? null
+                  : Theme.of(context).colorScheme.primary,
+            ),
+            itemBuilder: (_) => [
+              PopupMenuItem(value: 0, child: Text(tr('Elenenler dışında'))),
+              for (var i = 1; i <= 5; i++)
+                PopupMenuItem(
+                  value: i,
+                  child: Row(
+                    children: [
+                      Stars(rating: i, size: 18),
+                      if (i < 5) Text('  ${tr('ve üstü')}'),
+                    ],
+                  ),
+                ),
+              PopupMenuItem(value: -1, child: Text(tr('Yalnızca elenenler'))),
+            ],
+          ),
+          PopupMenuButton<SortBy>(
+            tooltip: tr('Sırala'),
+            initialValue: library.sort,
+            onSelected: (v) => library.sort = v,
+            icon: const Icon(Icons.sort),
+            itemBuilder: (_) => [
+              PopupMenuItem(value: SortBy.name, child: Text(tr('Ada göre'))),
+              PopupMenuItem(value: SortBy.date, child: Text(tr('Tarihe göre'))),
+            ],
+          ),
+          if (roomy) _settingsButton(),
+          PopupMenuButton<void>(
+            tooltip: tr('Diğer'),
+            itemBuilder: (_) => [
+              _item(tr('Tümünü seç'), library.selectAll, act: Act.selectAll),
+              if (library.folder != null)
+                _item(tr('Klasörü yenile'), () => _openFolder(library.folder!)),
+              if (!roomy) _item(tr('Ayarlar'), _openSettings),
+            ],
+          ),
+          _saveButton(
+            library.selected.isEmpty
+                ? '${tr('Hepsini kaydet')}${_hint(Act.save)}'
+                : '${tr('Seçilenleri kaydet')}${_hint(Act.save)}',
+            n > 0 && library.progress == null ? _exportSelected : null,
+          ),
+        ],
       ),
     );
   }
 
+  String _hint(Act a) => keys[a] == null ? '' : ' (${keys[a]})';
+
   Widget _openMenu() => isMobile
       ? IconButton(
-          tooltip: 'Fotoğraf aç',
+          tooltip: tr('Fotoğraf aç'),
           onPressed: editor.busy == null ? _pickFiles : null,
           icon: const Icon(Icons.folder_open),
         )
       : PopupMenuButton<void>(
-          tooltip: 'Aç',
+          tooltip: tr('Aç'),
           enabled: editor.busy == null && library.progress == null,
           icon: const Icon(Icons.folder_open),
           itemBuilder: (_) => [
-            PopupMenuItem(
-              onTap: _pickFolder,
-              child: const Text('Klasör aç (Ctrl+Shift+O)'),
-            ),
-            PopupMenuItem(
-              onTap: _pickFiles,
-              child: const Text('Fotoğraf aç (Ctrl+O)'),
-            ),
+            _item(tr('Klasör aç'), _pickFolder, act: Act.openFolder),
+            _item(tr('Fotoğraf aç'), _pickFiles, act: Act.openFiles),
           ],
         );
 
@@ -678,7 +831,7 @@ class _EditorPageState extends State<EditorPage> {
         const SizedBox(width: 12),
         Expanded(child: LinearProgressIndicator(value: j.done / j.total)),
         const SizedBox(width: 12),
-        TextButton(onPressed: library.cancel, child: const Text('İptal')),
+        TextButton(onPressed: library.cancel, child: Text(tr('İptal'))),
       ],
     ),
   );
@@ -691,147 +844,157 @@ class _EditorPageState extends State<EditorPage> {
         spacing: 8,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          Text('${list.length} seçili'),
+          Text(tr('{n} seçili', {'n': list.length})),
           Stars(
             rating: list.every((e) => e.rating == first) ? first : 0,
             size: 20,
             onRate: _rate,
           ),
           PopupMenuButton<Preset>(
-            tooltip: 'Seçilenlere hazır görünüm uygula',
+            tooltip: tr('Seçilenlere hazır görünüm uygula'),
             onSelected: (v) => _applyToSelected(
-              '"${v.name}" uygulandı',
+              tr('Görünüm uygulandı: {ad}', {'ad': v.name}),
               (old) => Editor.withPreset(old, v.settings),
             ),
             itemBuilder: (_) => [
-              for (final e in [...builtInPresets, ...presets.items])
+              for (final e in [
+                for (final b in builtInPresets)
+                  (name: tr(b.name), settings: b.settings),
+                ...presets.items,
+              ])
                 PopupMenuItem(value: e, child: Text(e.name)),
             ],
-            child: const Padding(
-              padding: EdgeInsets.all(8),
+            child: Padding(
+              padding: const EdgeInsets.all(8),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.auto_awesome, size: 18),
-                  SizedBox(width: 6),
-                  Text('Görünüm'),
+                  const Icon(Icons.photo_filter, size: 18),
+                  const SizedBox(width: 6),
+                  Text(tr('Görünüm')),
                 ],
               ),
             ),
           ),
           TextButton(
             onPressed: editor.canPaste ? _paste : null,
-            child: const Text('Ayarları yapıştır'),
+            child: Text(tr('Ayarları yapıştır')),
           ),
           TextButton(
             onPressed: list.any((e) => e.edited)
-                ? () => _applyToSelected('ayarlar sıfırlandı', (_) => {})
+                ? () => _applyToSelected(tr('Ayarlar sıfırlandı'), (_) => {})
                 : null,
-            child: const Text('Sıfırla'),
+            child: Text(tr('Sıfırla')),
           ),
           TextButton(
             onPressed: library.clearSelection,
-            child: const Text('Seçimi kaldır'),
+            child: Text(tr('Seçimi kaldır')),
           ),
         ],
       ),
     );
   }
 
-  Widget _toolbar() {
+  /// [roomy] değilse az kullanılan düğmeler "Diğer" menüsüne iner.
+  Widget _toolbar(bool roomy) {
     final ready = editor.ready;
-    return IconButtonTheme(
-      data: const IconButtonThemeData(
-        style: ButtonStyle(visualDensity: VisualDensity.compact),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(8),
-        child: Row(
-          children: [
-            if (library.isOpen)
-              IconButton(
-                tooltip: 'Galeri (G)',
-                onPressed: editor.busy == null ? _browse : null,
-                icon: const Icon(Icons.grid_view),
-              )
-            else
-              _openMenu(),
-            Expanded(
-              child: Text(
-                editor.photo == null
-                    ? 'Kanko DarkRoom'
-                    : p.basename(editor.photo!.path),
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-            if (library.find(editor.photo?.path ?? '') case final e?
-                when MediaQuery.sizeOf(context).width > 1000)
-              Stars(rating: e.rating, size: 18, onRate: _rate),
+    final entry = library.find(editor.photo?.path ?? '');
+    return Padding(
+      padding: const EdgeInsets.all(10),
+      child: Row(
+        children: [
+          if (library.isOpen)
             IconButton(
-              tooltip: 'Geri al (Ctrl+Z)',
-              onPressed: ready && editor.canUndo ? editor.undo : null,
-              icon: const Icon(Icons.undo),
+              tooltip: keys.tip(Act.gallery),
+              onPressed: editor.busy == null ? _browse : null,
+              icon: const Icon(Icons.grid_view),
+            )
+          else
+            _openMenu(),
+          const SizedBox(width: 8),
+          _title(
+            editor.photo == null
+                ? 'Kanko DarkRoom'
+                : p.basename(editor.photo!.path),
+          ),
+          if (entry != null && entry.rating != 0)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Stars(rating: entry.rating),
             ),
+          IconButton(
+            tooltip: keys.tip(Act.undo),
+            onPressed: ready && editor.canUndo ? editor.undo : null,
+            icon: const Icon(Icons.undo),
+          ),
+          if (roomy)
             IconButton(
-              tooltip: 'Yinele (Ctrl+Y)',
+              tooltip: keys.tip(Act.redo),
               onPressed: ready && editor.canRedo ? editor.redo : null,
               icon: const Icon(Icons.redo),
             ),
-            IconButton(
-              tooltip: 'Kırp ve döndür (R)',
-              isSelected: editor.cropping,
-              onPressed: ready
-                  ? () => editor.cropping = !editor.cropping
-                  : null,
-              icon: const Icon(Icons.crop),
-            ),
-            IconButton(
-              tooltip: 'Maskeler (M)',
-              isSelected: editor.masking,
-              onPressed: ready ? () => editor.masking = !editor.masking : null,
-              icon: const Icon(Icons.brush_outlined),
-            ),
-            IconButton(
-              tooltip: 'Önce / sonra',
-              isSelected: editor.showOriginal,
-              onPressed: ready && !editor.cropping
-                  ? () => editor.showOriginal = !editor.showOriginal
-                  : null,
-              icon: const Icon(Icons.compare),
-            ),
-            IconButton(
-              tooltip: 'JPEG olarak kaydet',
-              onPressed: ready ? _export : null,
-              icon: const Icon(Icons.save_alt),
-            ),
-            PopupMenuButton<void>(
-              tooltip: 'Diğer',
-              itemBuilder: (_) => [
+          IconButton(
+            tooltip: keys.tip(Act.compare),
+            isSelected: editor.showOriginal,
+            onPressed: ready && !editor.cropping ? _compare : null,
+            icon: const Icon(Icons.compare),
+          ),
+          if (roomy) _settingsButton(),
+          PopupMenuButton<void>(
+            tooltip: tr('Diğer'),
+            itemBuilder: (context) => [
+              if (entry != null)
                 PopupMenuItem(
-                  enabled: ready,
-                  onTap: _copy,
-                  child: const Text('Ayarları kopyala (Ctrl+Shift+C)'),
-                ),
-                PopupMenuItem(
-                  enabled: ready && editor.canPaste,
-                  onTap: _paste,
-                  child: const Text('Ayarları yapıştır (Ctrl+Shift+V)'),
-                ),
-                PopupMenuItem(
-                  enabled: ready && editor.edited,
-                  onTap: editor.resetAll,
-                  child: const Text('Tüm ayarları sıfırla'),
-                ),
-                // iOS'ta güncelleme yalnızca App Store'dan gelir.
-                if (!Platform.isIOS)
-                  PopupMenuItem(
-                    onTap: _checkUpdates,
-                    child: const Text('Güncellemeleri denetle'),
+                  enabled: false,
+                  child: Stars(
+                    rating: entry.rating,
+                    size: 20,
+                    onRate: (v) {
+                      Navigator.pop(context);
+                      _rate(v);
+                    },
                   ),
-              ],
-            ),
-          ],
-        ),
+                ),
+              if (!roomy)
+                _item(
+                  tr('Yinele'),
+                  editor.redo,
+                  enabled: ready && editor.canRedo,
+                  act: Act.redo,
+                ),
+              _item(
+                tr('Ayarları kopyala'),
+                _copy,
+                enabled: ready,
+                act: Act.copy,
+              ),
+              _item(
+                tr('Ayarları yapıştır'),
+                _paste,
+                enabled: ready && editor.canPaste,
+                act: Act.paste,
+              ),
+              _item(
+                tr('Tüm ayarları sıfırla'),
+                editor.resetAll,
+                enabled: ready && editor.edited,
+              ),
+              _item(
+                tr('Fotoğraf bilgisi'),
+                () => showDialog<void>(
+                  context: this.context,
+                  builder: (_) => InfoDialog(editor: editor),
+                ),
+                enabled: ready,
+              ),
+              if (!roomy) _item(tr('Ayarlar'), _openSettings),
+            ],
+          ),
+          _saveButton(
+            '${tr('JPEG olarak kaydet')}${_hint(Act.save)}',
+            ready ? _export : null,
+          ),
+        ],
       ),
     );
   }
@@ -850,14 +1013,14 @@ class _EditorPageState extends State<EditorPage> {
                 FilledButton.icon(
                   onPressed: _pickFolder,
                   icon: const Icon(Icons.folder_open),
-                  label: const Text('Klasör aç'),
+                  label: Text(tr('Klasör aç')),
                 ),
                 const SizedBox(height: 12),
               ],
               OutlinedButton.icon(
                 onPressed: _pickFiles,
                 icon: const Icon(Icons.photo_outlined),
-                label: const Text('Fotoğraf aç'),
+                label: Text(tr('Fotoğraf aç')),
               ),
             ],
           ),

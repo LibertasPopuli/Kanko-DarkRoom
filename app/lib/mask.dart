@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'editor.dart';
 import 'engine.dart';
+import 'l10n.dart';
 
 /// Maske ekranında fotoğrafın üzerinde sürüklemenin ne yapacağı.
 enum MaskTool { shape, add, erase }
@@ -38,7 +39,7 @@ const maskFeather = Control(
 String maskName(List<Settings> masks, int i) {
   final kind = masks[i]['kind'];
   final n = masks.take(i + 1).where((m) => m['kind'] == kind).length;
-  return '${maskKinds.firstWhere((k) => k.$1 == kind).$2} $n';
+  return '${tr(maskKinds.firstWhere((k) => k.$1 == kind).$2)} $n';
 }
 
 /// Görünen fotoğrafın ortasına yerleşen yeni maske.

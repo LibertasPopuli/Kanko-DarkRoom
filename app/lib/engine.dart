@@ -13,6 +13,8 @@ import 'dart:ui' show Offset, Rect, Size;
 
 import 'package:ffi/ffi.dart';
 
+import 'l10n.dart';
+
 @Native<Pointer<Utf8> Function()>(symbol: 'ng_last_error')
 external Pointer<Utf8> _lastError();
 @Native<Pointer<Void> Function(Pointer<Utf8>)>(symbol: 'ng_open')
@@ -380,7 +382,7 @@ class Worker {
     port.send((job, reply.sendPort));
     final (Object? value, String? error) =
         await reply.first as (Object?, String?);
-    if (error != null) throw EngineException(error);
+    if (error != null) throw EngineException(trError(error));
     return value as T;
   }
 

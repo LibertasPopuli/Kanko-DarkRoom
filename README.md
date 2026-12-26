@@ -18,6 +18,9 @@ Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
   - `src/geometry.rs`, `src/curve.rs`: kırpma/döndürme ve ton eğrisi
   - `src/ffi.rs`: uygulamanın çağırdığı C arayüzü
 - `app/`: Flutter arayüzü. `hook/build.dart` motoru her derlemede kendiliğinden derler.
+  - `lib/panel.dart`: araçlar ve ayarları; yeni ayar buradaki `Tool` ya da `Sub` listesine girer
+  - `lib/shortcuts.dart`, `lib/settings_page.dart`: kısayollar ve ayarlar sayfası
+  - `lib/l10n.dart`, `lib/lang/`: diller
 
 Veri kamera renk uzayında 16 bit doğrusal tutulur, GPU'da kayan noktayla işlenir ve ancak
 en sonda 8 bit sRGB'ye çevrilir. Ekranda yalnızca görünen bölge, uygun boyda işlenir;
@@ -33,6 +36,13 @@ git clone --recurse-submodules https://github.com/LibertasPopuli/Kanko-DarkRoom.
 cd Kanko-DarkRoom/app
 flutter run
 ```
+
+## Dil ekleme
+
+Metinler kodda Türkçe yazılır. Yeni dil için `app/lib/lang/en.dart` dosyasını kopyalayıp
+sağdaki metinleri çevir, dili `app/lib/l10n.dart` içindeki `languages` ve `translations`
+listelerine, kurulumda da sorulsun diye aynı kodla `app/windows/installer.iss` içindeki
+`[Languages]` ve `[CustomMessages]` bölümlerine ekle. Eksik ya da fazla çeviriyi `flutter test` söyler.
 
 ## Sürüm çıkarma ve güncelleme
 

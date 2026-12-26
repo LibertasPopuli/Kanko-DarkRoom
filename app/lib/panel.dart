@@ -6,206 +6,428 @@ import 'package:material_ui/material_ui.dart';
 
 import 'editor.dart';
 import 'engine.dart';
+import 'l10n.dart';
 import 'mask.dart';
 import 'presets.dart';
+import 'shortcuts.dart';
 
-/// Düzenleme araçları.
+/// Yan çubuktaki araçlar. [keys], aracın dokunduğu ayarlardır.
+enum Tool {
+  look(Act.look, Icons.photo_filter),
+  light(Act.light, Icons.wb_sunny_outlined),
+  colour(Act.colour, Icons.water_drop_outlined),
+  detail(Act.detail, Icons.change_history),
+  effects(Act.effects, Icons.auto_awesome_outlined),
+  lens(Act.lens, Icons.camera_outlined),
+  crop(Act.crop, Icons.crop),
+  mask(Act.mask, Icons.brush_outlined);
+
+  const Tool(this.act, this.icon);
+  final Act act;
+  final IconData icon;
+
+  /// Doğrudan görünen kaydırıcılar.
+  List<Control> get controls => switch (this) {
+    light => lightControls,
+    colour => [...whiteBalance, ...colourControls],
+    detail => detailControls,
+    effects => effectControls,
+    lens => lensManual,
+    _ => const [],
+  };
+
+  /// Bir tık içerideki sayfalar.
+  List<Sub> get subs => [
+    for (final s in Sub.values)
+      if (s.tool == this) s,
+  ];
+
+  Set<String> get keys => switch (this) {
+    crop => const {'crop', 'angle', 'rotate', 'flip'},
+    mask => const {'masks'},
+    lens => lensKeys.toSet(),
+    _ => {for (final c in controls) c.key, for (final s in subs) ...s.keys},
+  };
+}
+
+/// Az kullanılan ayarların sayfaları.
+enum Sub {
+  curve(Tool.light, 'Ton eğrisi'),
+  mixer(Tool.colour, 'Renk karıştırıcı'),
+  grade(Tool.colour, 'Renk tonlama'),
+  sharpen(Tool.detail, 'Keskinlik ince ayarı'),
+  effect(Tool.effects, 'Vinyet ve gren ince ayarı');
+
+  const Sub(this.tool, this.label);
+  final Tool tool;
+  final String label;
+
+  List<Control> get controls => switch (this) {
+    sharpen => sharpenFine,
+    effect => effectFine,
+    _ => const [],
+  };
+  List<String> get keys => switch (this) {
+    curve => const ['curve'],
+    mixer => const ['hue', 'sat', 'lum'],
+    grade => gradeKeys,
+    _ => [for (final c in controls) c.key],
+  };
+}
+
+/// Araçların simgeleri; yanda dikey, altta yatay durur.
+class ToolBarStrip extends StatelessWidget {
+  const ToolBarStrip({
+    super.key,
+    required this.editor,
+    required this.shortcuts,
+    required this.selected,
+    required this.onSelect,
+    required this.axis,
+    this.labels = true,
+  });
+  final Editor editor;
+  final KeyMap shortcuts;
+  final Tool selected;
+  final ValueChanged<Tool> onSelect;
+  final Axis axis;
+  final bool labels;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final flat = axis == Axis.horizontal;
+      final n = Tool.values.length;
+      final width = flat ? math.max(box.maxWidth / n, 46.0) : 76.0;
+      return SingleChildScrollView(
+        scrollDirection: axis,
+        child: Flex(
+          direction: axis,
+          children: [
+            for (final t in Tool.values)
+              SizedBox(width: width, child: _button(context, t)),
+          ],
+        ),
+      );
+    },
+  );
+
+  Widget _button(BuildContext context, Tool t) {
+    final c = Theme.of(context).colorScheme;
+    final on = t == selected;
+    final color = on ? c.primary : Colors.white60;
+    return Tooltip(
+      message: shortcuts.tip(t.act),
+      excludeFromSemantics: true,
+      child: Semantics(
+        selected: on,
+        button: true,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+          child: Material(
+            color: on ? c.secondaryContainer : Colors.transparent,
+            borderRadius: BorderRadius.circular(12),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: editor.ready ? () => onSelect(t) : null,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Badge(
+                      // Bu araçta değişiklik var.
+                      isLabelVisible: t.keys.any(editor.settings.containsKey),
+                      smallSize: 6,
+                      backgroundColor: c.primary,
+                      child: Icon(t.icon, size: 22, color: color),
+                    ),
+                    if (labels) ...[
+                      const SizedBox(height: 4),
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          tr(t.act.label),
+                          maxLines: 1,
+                          style: TextStyle(fontSize: 11, color: color),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Seçili aracın ayarları.
 class Panel extends StatelessWidget {
-  const Panel({super.key, required this.editor, required this.presets});
+  const Panel({
+    super.key,
+    required this.editor,
+    required this.presets,
+    required this.tool,
+    required this.sub,
+    required this.onSub,
+    this.histogram = false,
+    this.below = false,
+    this.columns = 1,
+  });
   final Editor editor;
   final PresetStore presets;
+  final Tool tool;
+
+  /// Açık alt sayfa.
+  final Sub? sub;
+  final ValueChanged<Sub?> onSub;
+  final bool histogram;
+
+  /// Fotoğrafın altında mı duruyor? O zaman yer kazanmak için başlık yoktur.
+  final bool below;
+  final int columns;
 
   @override
   Widget build(BuildContext context) {
-    final small = _small(context);
-    final i = editor.photo!.info;
-    final out = editor.outputSize;
-    final shot = [
-      if (i.iso > 0) 'ISO ${i.iso.round()}',
-      if (i.shutter > 0)
-        i.shutter < 0.4
-            ? '1/${(1 / i.shutter).round()} sn'
-            : '${i.shutter.toStringAsFixed(1)} sn',
-      if (i.aperture > 0) 'f/${i.aperture.toStringAsFixed(1)}',
-      if (i.focal > 0) '${i.focal.round()} mm',
-    ].join('  ');
+    final sub = this.sub;
+    final reset = TextButton(
+      onPressed:
+          editor.ready &&
+              (sub?.keys ?? tool.keys).any(editor.settings.containsKey)
+          ? () => editor.resetKeys(sub?.keys ?? tool.keys)
+          : null,
+      child: Text(tr('Sıfırla')),
+    );
     return ListView(
-      key: const PageStorageKey('panel'),
-      padding: const EdgeInsets.all(16),
+      key: PageStorageKey('panel-${tool.name}-${sub?.name}'),
+      padding: EdgeInsets.fromLTRB(20, below ? 12 : 14, 20, 20),
       children: [
-        SizedBox(
-          height: 90,
-          child: CustomPaint(painter: HistogramPainter(editor.histogram)),
-        ),
-        const SizedBox(height: 8),
-        if (i.camera.isNotEmpty) Text(i.camera, style: small),
-        if (shot.isNotEmpty) Text(shot, style: small),
-        Text('${out.width.round()} × ${out.height.round()}', style: small),
-        if (i.damaged)
-          Text(
-            'Dosya hasarlı: görüntünün bir kısmı okunamadı.',
-            style: small.copyWith(color: Theme.of(context).colorScheme.error),
+        if (editor.photo!.info.damaged)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Text(
+              tr('Dosya hasarlı: görüntünün bir kısmı okunamadı.'),
+              style: _small(context)
+                  .copyWith(color: Theme.of(context).colorScheme.error),
+            ),
           ),
-        Section(
-          title: 'Hazır görünümler',
-          editor: editor,
-          child: PresetList(editor: editor, presets: presets),
-        ),
-        Section(
-          title: 'Beyaz dengesi',
-          editor: editor,
-          keys: [for (final c in whiteBalance) c.key],
-          child: _sliders(whiteBalance),
-        ),
-        Section(
-          title: 'Işık',
-          editor: editor,
-          keys: [for (final c in light) c.key],
-          child: _sliders(light),
-        ),
-        Section(
-          title: 'Netlik',
-          editor: editor,
-          keys: [for (final c in presence) c.key],
-          child: _sliders(presence),
-        ),
-        Section(
-          title: 'Ton eğrisi',
-          editor: editor,
-          keys: const ['curve'],
-          child: CurveEditor(editor: editor),
-        ),
-        Section(
-          title: 'Renk',
-          editor: editor,
-          keys: [for (final c in colour) c.key],
-          child: _sliders(colour),
-        ),
-        Section(
-          title: 'Renk karıştırıcı (HSL)',
-          editor: editor,
-          keys: const ['hue', 'sat', 'lum'],
-          child: HslMixer(editor: editor),
-        ),
-        Section(
-          title: 'Renk tonlama',
-          editor: editor,
-          keys: gradeKeys,
-          child: GradeEditor(editor: editor),
-        ),
-        Section(
-          title: 'Keskinlik ve kumlanma',
-          editor: editor,
-          keys: [for (final c in detail) c.key],
-          child: _sliders(detail),
-        ),
-        Section(
-          title: 'Lens ve perspektif',
-          editor: editor,
-          keys: lensKeys,
-          child: Column(
+        if (histogram && !below) ...[
+          SizedBox(
+            height: 80,
+            child: CustomPaint(painter: HistogramPainter(editor.histogram)),
+          ),
+          const SizedBox(height: 10),
+        ],
+        if (sub != null)
+          Row(
             children: [
-              LensSwitch(editor: editor),
-              _sliders(lensManual),
+              IconButton(
+                tooltip: tr('Geri'),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => onSub(null),
+                icon: const Icon(Icons.arrow_back, size: 20),
+              ),
+              const SizedBox(width: 4),
+              Expanded(child: _title(context, sub.label)),
+              reset,
             ],
+          )
+        else if (!below)
+          SizedBox(
+            height: 40,
+            child: Row(
+              children: [
+                Expanded(child: _title(context, tool.act.label)),
+                if (tool != Tool.look) reset,
+              ],
+            ),
           ),
-        ),
-        Section(
-          title: 'Efektler',
-          editor: editor,
-          keys: [for (final c in effects) c.key],
-          child: _sliders(effects),
-        ),
-        const SizedBox(height: 16),
-        Text(
-          '${i.gpu}\nKare: ${editor.frameTime?.inMilliseconds ?? '–'} ms',
-          style: small,
+        SizedBox(height: below && sub == null ? 0 : 12),
+        ...switch (sub) {
+          Sub.curve => [
+            Center(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: below ? 240 : 320),
+                child: CurveEditor(editor: editor),
+              ),
+            ),
+          ],
+          Sub.mixer => [HslMixer(editor: editor, columns: columns)],
+          Sub.grade => [_narrow(GradeEditor(editor: editor))],
+          Sub.sharpen || Sub.effect => [_sliders(sub!.controls)],
+          null => [
+            if (tool == Tool.look) PresetList(editor: editor, presets: presets),
+            if (tool == Tool.lens) _narrow(LensSwitch(editor: editor)),
+            _sliders(tool.controls),
+            for (final s in tool.subs) _more(context, s),
+            if (below && tool != Tool.look)
+              Align(alignment: Alignment.centerRight, child: reset),
+          ],
+        },
+      ],
+    );
+  }
+
+  Widget _title(BuildContext context, String label) => Text(
+    tr(label),
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: Theme.of(context).textTheme.titleMedium,
+  );
+
+  Widget _narrow(Widget child) => Center(
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 420),
+      child: child,
+    ),
+  );
+
+  Widget _more(BuildContext context, Sub s) {
+    final changed = s.keys.any(editor.settings.containsKey);
+    return Column(
+      children: [
+        const Divider(height: 1, color: Colors.white10),
+        InkWell(
+          onTap: () => onSub(s),
+          child: SizedBox(
+            height: 46,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    tr(s.label),
+                    style: const TextStyle(color: Colors.white70),
+                  ),
+                ),
+                if (changed)
+                  Icon(
+                    Icons.circle,
+                    size: 7,
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                const SizedBox(width: 6),
+                const Icon(
+                  Icons.chevron_right,
+                  size: 20,
+                  color: Colors.white38,
+                ),
+              ],
+            ),
+          ),
         ),
       ],
     );
   }
 
-  Widget _sliders(List<Control> controls) => Column(
+  Widget _sliders(List<Control> controls) => Columns(
+    count: columns,
+    gap: below ? 0 : 8,
     children: [
-      for (final c in controls) ControlSlider(editor: editor, control: c),
+      for (final c in controls)
+        ControlSlider(key: ValueKey(c.key), editor: editor, control: c),
     ],
   );
+}
+
+/// Çocukları soldan sağa, [count] sütuna dizer.
+class Columns extends StatelessWidget {
+  const Columns({
+    super.key,
+    required this.count,
+    this.gap = 0,
+    required this.children,
+  });
+  final int count;
+
+  /// Satırların altındaki boşluk.
+  final double gap;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    children: [
+      for (var i = 0; i < children.length; i += count) ...[
+        Row(
+          children: [
+            for (var j = 0; j < count; j++) ...[
+              if (j > 0) const SizedBox(width: 36),
+              Expanded(
+                child: i + j < children.length
+                    ? children[i + j]
+                    : const SizedBox(),
+              ),
+            ],
+          ],
+        ),
+        SizedBox(height: gap),
+      ],
+    ],
+  );
+}
+
+/// Çekim bilgileri ve histogram.
+class InfoDialog extends StatelessWidget {
+  const InfoDialog({super.key, required this.editor});
+  final Editor editor;
+
+  @override
+  Widget build(BuildContext context) {
+    final i = editor.photo!.info;
+    final out = editor.outputSize;
+    final shot = [
+      if (i.iso > 0) 'ISO ${i.iso.round()}',
+      if (i.shutter > 0)
+        tr('{n} sn', {
+          'n': i.shutter < 0.4
+              ? '1/${(1 / i.shutter).round()}'
+              : number(i.shutter, 1),
+        }),
+      if (i.aperture > 0) 'f/${number(i.aperture, 1)}',
+      if (i.focal > 0) '${i.focal.round()} mm',
+    ].join('   ');
+    return AlertDialog(
+      title: Text(tr('Fotoğraf bilgisi')),
+      content: SizedBox(
+        width: 340,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              height: 110,
+              width: double.infinity,
+              child: CustomPaint(painter: HistogramPainter(editor.histogram)),
+            ),
+            const SizedBox(height: 16),
+            for (final line in [
+              i.camera,
+              i.lens,
+              shot,
+              '${out.width.round()} × ${out.height.round()}',
+            ])
+              if (line.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(line),
+                ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(tr('Kapat')),
+        ),
+      ],
+    );
+  }
 }
 
 TextStyle _small(BuildContext context) =>
     Theme.of(context).textTheme.bodySmall!.copyWith(color: Colors.white60);
-
-/// Açılıp kapanan bölüm; değişiklik varsa sıfırlama düğmesi gösterir.
-class Section extends StatefulWidget {
-  const Section({
-    super.key,
-    required this.title,
-    required this.editor,
-    this.keys = const [],
-    required this.child,
-  });
-  final String title;
-  final Editor editor;
-  final List<String> keys;
-  final Widget child;
-  @override
-  State<Section> createState() => _SectionState();
-}
-
-class _SectionState extends State<Section> {
-  /// Kapatılan bölümler başka fotoğrafta da kapalı kalsın. Uzun paneli
-  /// boğmamak için az kullanılanlar kapalı başlar.
-  static final _closed = {
-    'Hazır görünümler',
-    'Ton eğrisi',
-    'Renk karıştırıcı (HSL)',
-    'Renk tonlama',
-    'Lens ve perspektif',
-    'Efektler',
-  };
-  bool get _open => !_closed.contains(widget.title);
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      const SizedBox(height: 8),
-      InkWell(
-        onTap: () => setState(
-          () =>
-              _open ? _closed.add(widget.title) : _closed.remove(widget.title),
-        ),
-        child: SizedBox(
-          height: 36,
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  widget.title,
-                  style: Theme.of(context).textTheme.titleSmall,
-                ),
-              ),
-              if (widget.keys.any(widget.editor.settings.containsKey))
-                IconButton(
-                  tooltip: '${widget.title}: sıfırla',
-                  visualDensity: VisualDensity.compact,
-                  iconSize: 18,
-                  onPressed: () => widget.editor.resetKeys(widget.keys),
-                  icon: const Icon(Icons.restart_alt),
-                ),
-              Icon(
-                _open ? Icons.expand_less : Icons.expand_more,
-                size: 20,
-                color: Colors.white60,
-              ),
-            ],
-          ),
-        ),
-      ),
-      if (_open) widget.child,
-    ],
-  );
-}
 
 class ControlSlider extends StatelessWidget {
   const ControlSlider({
@@ -224,7 +446,7 @@ class ControlSlider extends StatelessWidget {
     final v = editor.valueOf(c);
     final enabled = editor.busy == null && !editor.showOriginal;
     return ValueSlider(
-      label: c.label,
+      label: tr(c.label),
       swatch: swatch,
       value: v,
       min: c.min,
@@ -239,6 +461,7 @@ class ControlSlider extends StatelessWidget {
           : c.key == angle.key
           ? '°'
           : '',
+      origin: editor.defaultOf(c),
       onReset: () => editor.reset(c),
       onChanged: enabled ? (x) => editor.set(c, x) : null,
       onChangeEnd: editor.endGesture,
@@ -258,6 +481,7 @@ class ValueSlider extends StatelessWidget {
     this.unit = '',
     this.log = false,
     this.swatch,
+    this.origin,
     this.onReset,
     required this.onChanged,
     this.onChangeEnd,
@@ -269,6 +493,9 @@ class ValueSlider extends StatelessWidget {
   /// Logaritmik ölçek.
   final bool log;
   final Color? swatch;
+
+  /// Dokunulmamış değer; çubuk buradan boyanır.
+  final double? origin;
   final VoidCallback? onReset, onChangeEnd;
   final ValueChanged<double>? onChanged;
 
@@ -276,6 +503,9 @@ class ValueSlider extends StatelessWidget {
   Widget build(BuildContext context) {
     double enc(double x) => log ? math.log(x) : x;
     double dec(double x) => log ? math.exp(x) : x;
+    final from = (origin ?? min).clamp(min, max);
+    final changed =
+        origin != null && number(value, digits) != number(from, digits);
     return GestureDetector(
       // Çift tıklama varsayılana döndürür.
       onDoubleTap: onChanged == null ? null : onReset,
@@ -295,22 +525,78 @@ class ValueSlider extends StatelessWidget {
                 ),
               Expanded(child: Text(label)),
               Text(
-                '${value > 0 && min < 0 ? '+' : ''}'
-                '${value.toStringAsFixed(digits)}$unit',
+                '${min < 0 && value > 0 && number(value, digits) != number(0, digits) ? '+' : ''}'
+                '${number(value, digits)}$unit',
+                style: TextStyle(
+                  color: changed
+                      ? Theme.of(context).colorScheme.primary
+                      : Colors.white54,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
               ),
             ],
           ),
-          Slider(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            min: enc(min),
-            max: enc(max),
-            value: enc(value.clamp(min, max)),
-            semanticFormatterCallback: (x) => dec(x).toStringAsFixed(digits),
-            onChanged: onChanged == null ? null : (x) => onChanged!(dec(x)),
-            onChangeEnd: (_) => onChangeEnd?.call(),
+          SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackShape: OriginTrack(
+                (enc(from) - enc(min)) / (enc(max) - enc(min)),
+              ),
+            ),
+            child: Slider(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              min: enc(min),
+              max: enc(max),
+              value: enc(value.clamp(min, max)),
+              semanticFormatterCallback: (x) => number(dec(x), digits),
+              onChanged: onChanged == null ? null : (x) => onChanged!(dec(x)),
+              onChangeEnd: (_) => onChangeEnd?.call(),
+            ),
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Çubuğu uçtan değil, dokunulmamış değerden başlayarak boyar.
+class OriginTrack extends SliderTrackShape with BaseSliderTrackShape {
+  const OriginTrack(this.origin);
+
+  /// 0-1 arasında yer.
+  final double origin;
+
+  @override
+  void paint(
+    PaintingContext context,
+    Offset offset, {
+    required RenderBox parentBox,
+    required SliderThemeData sliderTheme,
+    required Animation<double> enableAnimation,
+    required Offset thumbCenter,
+    Offset? secondaryOffset,
+    bool isEnabled = false,
+    bool isDiscrete = false,
+    required TextDirection textDirection,
+  }) {
+    final r = getPreferredRect(
+      parentBox: parentBox,
+      offset: offset,
+      sliderTheme: sliderTheme,
+      isEnabled: isEnabled,
+      isDiscrete: isDiscrete,
+    );
+    void bar(double a, double b, Color color) => context.canvas.drawRRect(
+      RRect.fromLTRBR(a, r.top, b, r.bottom, Radius.circular(r.height / 2)),
+      Paint()..color = color,
+    );
+    bar(r.left, r.right, sliderTheme.inactiveTrackColor!);
+    final x = r.left + r.width * origin;
+    bar(
+      math.min(x, thumbCenter.dx),
+      math.max(x, thumbCenter.dx),
+      isEnabled
+          ? sliderTheme.activeTrackColor!
+          : sliderTheme.disabledActiveTrackColor!,
     );
   }
 }
@@ -341,9 +627,9 @@ class LensSwitch extends StatelessWidget {
         SwitchListTile(
           dense: true,
           contentPadding: EdgeInsets.zero,
-          title: const Text('Lens düzeltme', style: TextStyle(fontSize: 14)),
+          title: Text(tr('Lens düzeltme'), style: TextStyle(fontSize: 14)),
           subtitle: Text(
-            name ?? 'Lens tanınamadı, listeden seçebilirsin.',
+            name ?? tr('Lens tanınamadı, listeden seçebilirsin.'),
             style: _small(context),
           ),
           value: editor.lens && name != null,
@@ -354,7 +640,7 @@ class LensSwitch extends StatelessWidget {
         ),
         TextButton(
           onPressed: enabled ? () => _choose(context) : null,
-          child: Text(name == null ? 'Lens seç' : 'Bu lens değilse seç'),
+          child: Text(tr(name == null ? 'Lens seç' : 'Bu lens değilse seç')),
         ),
         const SizedBox(height: 8),
       ],
@@ -381,7 +667,7 @@ class _LensDialogState extends State<LensDialog> {
         if (words.every(c.name.toLowerCase().contains)) c,
     ];
     return AlertDialog(
-      title: const Text('Lens seç'),
+      title: Text(tr('Lens seç')),
       content: SizedBox(
         width: 460,
         height: 460,
@@ -389,12 +675,15 @@ class _LensDialogState extends State<LensDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (widget.lens.isNotEmpty)
-              Text('Fotoğrafta yazan: ${widget.lens}', style: _small(context)),
+              Text(
+                tr('Fotoğrafta yazan: {lens}', {'lens': widget.lens}),
+                style: _small(context),
+              ),
             TextField(
               autofocus: true,
-              decoration: const InputDecoration(
-                prefixIcon: Icon(Icons.search),
-                hintText: 'Ara, örneğin "sigma 17-70"',
+              decoration: InputDecoration(
+                prefixIcon: const Icon(Icons.search),
+                hintText: tr('Ara, örneğin "sigma 17-70"'),
               ),
               onChanged: (v) => setState(() => _find = v),
             ),
@@ -403,9 +692,10 @@ class _LensDialogState extends State<LensDialog> {
                   ? Center(
                       child: Text(
                         widget.choices.isEmpty
-                            ? 'Bu kamera için kayıtlı lens yok. Aşağıdaki '
-                                  'kaydırıcılarla elle düzeltebilirsin.'
-                            : 'Bulunamadı',
+                            ? tr(
+                                'Bu kamera için kayıtlı lens yok. Kaydırıcılarla elle düzeltebilirsin.',
+                              )
+                            : tr('Bulunamadı'),
                         textAlign: TextAlign.center,
                       ),
                     )
@@ -418,7 +708,7 @@ class _LensDialogState extends State<LensDialog> {
                               dense: true,
                               title: Text(c.name),
                               subtitle: c.sure
-                                  ? const Text('Fotoğrafla uyuşuyor')
+                                  ? Text(tr('Fotoğrafla uyuşuyor'))
                                   : null,
                               onTap: () => Navigator.pop(context, c.id),
                             ),
@@ -427,7 +717,7 @@ class _LensDialogState extends State<LensDialog> {
                     ),
             ),
             Text(
-              'Lens ölçümleri: Lensfun projesi (CC BY-SA 3.0)',
+              tr('Lens ölçümleri: Lensfun projesi (CC BY-SA 3.0)'),
               style: _small(context),
             ),
           ],
@@ -436,7 +726,7 @@ class _LensDialogState extends State<LensDialog> {
       actions: [
         TextButton(
           onPressed: () => Navigator.pop(context),
-          child: const Text('Vazgeç'),
+          child: Text(tr('Vazgeç')),
         ),
       ],
     );
@@ -444,8 +734,9 @@ class _LensDialogState extends State<LensDialog> {
 }
 
 class HslMixer extends StatefulWidget {
-  const HslMixer({super.key, required this.editor});
+  const HslMixer({super.key, required this.editor, this.columns = 1});
   final Editor editor;
+  final int columns;
   @override
   State<HslMixer> createState() => _HslMixerState();
 }
@@ -459,17 +750,22 @@ class _HslMixerState extends State<HslMixer> {
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       _Tabs(
-        names: const ['Ton', 'Doygunluk', 'Işık'],
+        names: [tr('Ton#hue'), tr('Doygunluk'), tr('Işık#lum')],
         selected: _keys.indexOf(_key),
         onChanged: (i) => setState(() => _key = _keys[i]),
       ),
-      for (final (i, (name, color)) in hslColours.indexed)
-        ControlSlider(
-          key: ValueKey('$_key$i'),
-          editor: widget.editor,
-          control: Control(_key, name, -100, 100, index: i),
-          swatch: color,
-        ),
+      Columns(
+        count: widget.columns,
+        children: [
+          for (final (i, (name, color)) in hslColours.indexed)
+            ControlSlider(
+              key: ValueKey('$_key$i'),
+              editor: widget.editor,
+              control: Control(_key, name, -100, 100, index: i),
+              swatch: color,
+            ),
+        ],
+      ),
     ],
   );
 }
@@ -505,19 +801,19 @@ class PresetList extends StatelessWidget {
       children: [
         for (final e in builtInPresets)
           ActionChip(
-            label: Text(e.name),
+            label: Text(tr(e.name)),
             onPressed: () => editor.applyPreset(e.settings),
           ),
         for (final e in presets.items)
           InputChip(
             label: Text(e.name),
             onPressed: () => editor.applyPreset(e.settings),
-            deleteButtonTooltipMessage: 'Sil',
+            deleteButtonTooltipMessage: tr('Sil'),
             onDeleted: () => _delete(context, e.name),
           ),
         ActionChip(
           avatar: const Icon(Icons.add, size: 18),
-          label: const Text('Bu görünümü kaydet'),
+          label: Text(tr('Bu görünümü kaydet')),
           onPressed: editor.edited ? () => _save(context) : null,
         ),
       ],
@@ -528,16 +824,16 @@ class PresetList extends StatelessWidget {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('"$name" silinsin mi?'),
-        content: const Text('Bu görünümü uyguladığın fotoğraflar değişmez.'),
+        title: Text(tr('"{ad}" silinsin mi?', {'ad': name})),
+        content: Text(tr('Bu görünümü uyguladığın fotoğraflar değişmez.')),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('Vazgeç'),
+            child: Text(tr('Vazgeç')),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Sil'),
+            child: Text(tr('Sil')),
           ),
         ],
       ),
@@ -581,7 +877,7 @@ class _SavePresetState extends State<_SavePreset> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Görünümü kaydet'),
+    title: Text(tr('Görünümü kaydet')),
     content: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -589,9 +885,9 @@ class _SavePresetState extends State<_SavePreset> {
           controller: _name,
           autofocus: true,
           decoration: InputDecoration(
-            labelText: 'Ad',
+            labelText: tr('Ad'),
             helperText: widget.taken.contains(_name.text.trim())
-                ? 'Bu adda bir görünüm var, yerine yazılacak.'
+                ? tr('Bu adda bir görünüm var, yerine yazılacak.')
                 : null,
           ),
           onChanged: (_) => setState(() {}),
@@ -601,18 +897,18 @@ class _SavePresetState extends State<_SavePreset> {
           contentPadding: EdgeInsets.zero,
           value: _all,
           onChanged: (v) => setState(() => _all = v!),
-          title: const Text('Beyaz dengesi, pozlama ve keskinliği de kaydet'),
+          title: Text(tr('Beyaz dengesi, pozlama ve keskinliği de kaydet')),
         ),
       ],
     ),
     actions: [
       TextButton(
         onPressed: () => Navigator.pop(context),
-        child: const Text('Vazgeç'),
+        child: Text(tr('Vazgeç')),
       ),
       FilledButton(
         onPressed: _name.text.trim().isEmpty ? null : _done,
-        child: const Text('Kaydet'),
+        child: Text(tr('Kaydet')),
       ),
     ],
   );
@@ -649,7 +945,7 @@ class _GradeEditorState extends State<GradeEditor> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _Tabs(
-          names: const ['Gölge', 'Orta', 'Işık', 'Genel'],
+          names: [tr('Gölge'), tr('Orta'), tr('Işık#range'), tr('Genel#range')],
           selected: _range,
           onChanged: (i) => setState(() => _range = i),
         ),
@@ -862,7 +1158,7 @@ class _CurveEditorState extends State<CurveEditor> {
                   backgroundColor: k == _channel ? Colors.white12 : null,
                 ),
                 onPressed: () => setState(() => _channel = k),
-                child: Text(name, maxLines: 1),
+                child: Text(tr(name), maxLines: 1),
               ),
             ),
         ],
@@ -901,7 +1197,7 @@ class _CurveEditorState extends State<CurveEditor> {
       ),
       const SizedBox(height: 6),
       Text(
-        'Tıkla: nokta ekle · Çift tıkla: sil',
+        tr('Tıkla: nokta ekle · Çift tıkla: sil'),
         textAlign: TextAlign.center,
         style: _small(context),
       ),
@@ -975,9 +1271,12 @@ class CropPanel extends StatelessWidget {
         x == null || a == null ? x == a : (x - a).abs() < 1e-6;
     final out = editor.outputSize;
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
       children: [
-        Text('Kırp ve döndür', style: Theme.of(context).textTheme.titleMedium),
+        Text(
+          tr('Kırp ve döndür'),
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
         Text(
           '${out.width.round()} × ${out.height.round()}',
           style: _small(context),
@@ -990,8 +1289,8 @@ class CropPanel extends StatelessWidget {
           runSpacing: 8,
           children: [
             for (final (name, x) in [
-              ('Serbest', null),
-              ('Orijinal', original),
+              (tr('Serbest'), null),
+              (tr('Orijinal'), original),
               ('1:1', 1.0),
               for (final (p, q) in [(5, 4), (3, 2), (16, 9)])
                 wide ? ('$p:$q', p / q) : ('$q:$p', q / p),
@@ -1004,7 +1303,7 @@ class CropPanel extends StatelessWidget {
             if (a != null && a != 1)
               ActionChip(
                 avatar: const Icon(Icons.crop_rotate, size: 18),
-                label: const Text('Yatay / dikey'),
+                label: Text(tr('Yatay / dikey')),
                 onPressed: () => editor.setAspect(1 / a),
               ),
           ],
@@ -1014,17 +1313,17 @@ class CropPanel extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: [
             IconButton(
-              tooltip: 'Sola döndür',
+              tooltip: tr('Sola döndür'),
               onPressed: () => editor.rotate(clockwise: false),
               icon: const Icon(Icons.rotate_left),
             ),
             IconButton(
-              tooltip: 'Sağa döndür',
+              tooltip: tr('Sağa döndür'),
               onPressed: () => editor.rotate(clockwise: true),
               icon: const Icon(Icons.rotate_right),
             ),
             IconButton(
-              tooltip: 'Yatay çevir',
+              tooltip: tr('Yatay çevir'),
               onPressed: editor.flip,
               icon: const Icon(Icons.flip),
             ),
@@ -1036,14 +1335,14 @@ class CropPanel extends StatelessWidget {
             Expanded(
               child: OutlinedButton(
                 onPressed: editor.resetGeometry,
-                child: const Text('Sıfırla'),
+                child: Text(tr('Sıfırla')),
               ),
             ),
             const SizedBox(width: 12),
             Expanded(
               child: FilledButton(
                 onPressed: () => editor.cropping = false,
-                child: const Text('Bitti'),
+                child: Text(tr('Bitti')),
               ),
             ),
           ],
@@ -1066,19 +1365,19 @@ class MaskPanel extends StatelessWidget {
     double v(int i) => (lum![i] as num).toDouble();
     return ListView(
       key: const PageStorageKey('maskeler'),
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
       children: [
         Row(
           children: [
             Expanded(
               child: Text(
-                'Maskeler',
+                tr('Maskeler'),
                 style: Theme.of(context).textTheme.titleMedium,
               ),
             ),
             FilledButton(
               onPressed: () => editor.masking = false,
-              child: const Text('Bitti'),
+              child: Text(tr('Bitti')),
             ),
           ],
         ),
@@ -1090,8 +1389,8 @@ class MaskPanel extends StatelessWidget {
             for (final (kind, name, icon) in maskKinds)
               ActionChip(
                 avatar: Icon(icon, size: 18),
-                label: Text(name),
-                tooltip: '$name maskesi ekle',
+                label: Text(tr(name)),
+                tooltip: tr('Maske ekle'),
                 onPressed: masks.length < Editor.maxMasks
                     ? () => editor.addMask(kind)
                     : null,
@@ -1101,10 +1400,15 @@ class MaskPanel extends StatelessWidget {
         const SizedBox(height: 8),
         if (masks.isEmpty)
           Text(
-            'Fotoğrafın yalnızca bir bölümünü düzenlemek için maske ekle.\n\n'
-            'Geçiş: gökyüzü gibi bir kenardan başlayan alanlar.\n'
-            'Daire: yüz, çiçek gibi tek bir nesne.\n'
-            'Fırça: istediğin yeri elle boya.',
+            [
+              tr(
+                'Fotoğrafın yalnızca bir bölümünü düzenlemek için maske ekle.',
+              ),
+              '',
+              tr('Geçiş: gökyüzü gibi bir kenardan başlayan alanlar.'),
+              tr('Daire: yüz, çiçek gibi tek bir nesne.'),
+              tr('Fırça: istediğin yeri elle boya.'),
+            ].join('\n'),
             style: _small(context),
           ),
         for (final (i, x) in masks.indexed)
@@ -1123,7 +1427,9 @@ class MaskPanel extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 IconButton(
-                  tooltip: x['off'] == true ? 'Aç' : 'Geçici olarak kapat',
+                  tooltip: tr(
+                    x['off'] == true ? 'Aç#maske' : 'Geçici olarak kapat',
+                  ),
                   iconSize: 18,
                   visualDensity: VisualDensity.compact,
                   onPressed: () =>
@@ -1135,7 +1441,7 @@ class MaskPanel extends StatelessWidget {
                   ),
                 ),
                 IconButton(
-                  tooltip: 'Maskeyi sil',
+                  tooltip: tr('Maskeyi sil'),
                   iconSize: 18,
                   visualDensity: VisualDensity.compact,
                   onPressed: () => editor.removeMask(i),
@@ -1147,7 +1453,7 @@ class MaskPanel extends StatelessWidget {
         if (m != null) ...[
           const SizedBox(height: 12),
           _Tabs(
-            names: [if (!brush) 'Taşı', 'Boya', 'Sil'],
+            names: [if (!brush) tr('Taşı'), tr('Boya'), tr('Sil#boya')],
             selected: editor.tool.index - (brush ? 1 : 0),
             onChanged: (i) =>
                 editor.tool = MaskTool.values[i + (brush ? 1 : 0)],
@@ -1157,21 +1463,21 @@ class MaskPanel extends StatelessWidget {
               ControlSlider(editor: editor, control: maskFeather),
           ] else ...[
             ValueSlider(
-              label: 'Fırça boyu',
+              label: tr('Fırça boyu'),
               value: editor.brushSize,
               min: 1,
               max: 100,
               onChanged: (x) => editor.setBrush(size: x),
             ),
             ValueSlider(
-              label: 'Fırça yumuşaklığı',
+              label: tr('Fırça yumuşaklığı'),
               value: editor.brushFeather,
               min: 0,
               max: 100,
               onChanged: (x) => editor.setBrush(feather: x),
             ),
             ValueSlider(
-              label: 'Fırça gücü',
+              label: tr('Fırça gücü'),
               value: editor.brushFlow,
               min: 1,
               max: 100,
@@ -1179,17 +1485,17 @@ class MaskPanel extends StatelessWidget {
             ),
           ],
           _toggle(
-            'Maskeyi kırmızı göster',
+            tr('Maskeyi kırmızı göster'),
             editor.overlay,
             (x) => editor.overlay = x,
           ),
           _toggle(
-            'Ters çevir',
+            tr('Ters çevir'),
             m['invert'] == true,
             (x) => editor.changeMask({'invert': x}),
           ),
           _toggle(
-            'Yalnızca belirli parlaklık',
+            tr('Yalnızca belirli parlaklık'),
             lum != null,
             (x) => editor.changeMask({
               'lum': x ? const [50.0, 100.0] : null,
@@ -1198,8 +1504,11 @@ class MaskPanel extends StatelessWidget {
           if (lum != null) ...[
             Text(
               v(0) <= 0
-                  ? '%${v(1).round()} parlaklığa kadar'
-                  : '%${v(0).round()} – %${v(1).round()} parlaklık arası',
+                  ? tr('%{b} parlaklığa kadar', {'b': v(1).round()})
+                  : tr('%{a} – %{b} parlaklık arası', {
+                      'a': v(0).round(),
+                      'b': v(1).round(),
+                    }),
               style: _small(context),
             ),
             RangeSlider(

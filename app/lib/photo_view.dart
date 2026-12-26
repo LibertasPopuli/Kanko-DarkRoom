@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'crop.dart';
 import 'editor.dart';
 import 'engine.dart';
+import 'l10n.dart';
 import 'mask.dart';
 
 /// Fotoğrafı gösterir; yakınlaştırma, gezinme ve kırpma çerçevesi.
@@ -285,7 +286,8 @@ class _PhotoViewState extends State<PhotoView> {
                 style: TextButton.styleFrom(backgroundColor: Colors.black54),
                 onPressed: () => _toggle(box.biggest.center(Offset.zero)),
                 child: Text(
-                  '${_zoom == null ? 'Sığdır · ' : ''}%${(scale * 100).round()}',
+                  '${_zoom == null ? '${tr('Sığdır')} · ' : ''}'
+                  '${tr('%{n}', {'n': (scale * 100).round()})}',
                 ),
               ),
             ),

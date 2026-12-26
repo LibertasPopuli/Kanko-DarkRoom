@@ -9,13 +9,18 @@ function Install($extra) { (Start-Process $setup ($quiet + $extra) -Wait -PassTh
 function Running { @(Get-Process KankoDarkRoom -ErrorAction SilentlyContinue).Count }
 function Check($ok, $what) { if (-not $ok) { throw "BAŞARISIZ: $what" }; Write-Host "tamam: $what" }
 
-Check ((Install @()) -eq 0) 'ilk kurulum'
+Check ((Install '/LANG=en') -eq 0) 'ilk kurulum'
+Check ((Get-Content "$dir\language.txt") -eq 'en') 'kurulumda seçilen dil yazıldı'
 Check (Test-Path "$dir\unins000.exe") 'kurulu sürüm işareti'
 Check (Test-Path "$dir\vcruntime140.dll") 'Visual C++ kitaplığı pakette'
 
 $app = Start-Process "$dir\KankoDarkRoom.exe" "`"$photo`"" -PassThru
 Start-Sleep 12
 Check (-not $app.HasExited) 'uygulama açılıyor'
+$prefs = Get-ChildItem $env:APPDATA -Recurse -Filter prefs.json -ErrorAction SilentlyContinue |
+  Where-Object FullName -Match 'kanko' | Select-Object -First 1
+Check ((Get-Content $prefs.FullName -Raw | ConvertFrom-Json).language -eq 'en') 'uygulama kurulum dilini aldı'
+Check (-not (Test-Path "$dir\language.txt")) 'dil seçimi bir kez uygulanıyor'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
 $img = New-Object Drawing.Bitmap $b.Width, $b.Height
@@ -35,6 +40,7 @@ $null = $app.WaitForExit(8000)
 Check $app.HasExited 'uygulama pencereden kapanıyor'
 $null = $s.WaitForExit(60000)
 Check ($s.HasExited -and $s.ExitCode -eq 0) 'güncelleme kuruldu'
+Check (-not (Test-Path "$dir\language.txt")) 'güncelleme dile dokunmuyor'
 Start-Sleep 5
 Check ((Running) -eq 1) 'uygulama yeniden açıldı'
 
