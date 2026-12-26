@@ -1,1 +1,43 @@
-# Kanko-DarkRoom
+# Kanko DarkRoom
+
+RAW fotoğraf düzenleyici. Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
+Şu an ilk prototip aşamasında.
+
+## Yapı
+
+- `engine/`: Rust motoru. LibRaw ile RAW açar, bütün renk işlemlerini wgpu ile ekran kartında yapar.
+  - `src/develop.wgsl`: renk ve ton işlemleri
+  - `src/color.rs`: Kelvin/ton modeli
+  - `src/ffi.rs`: uygulamanın çağırdığı C arayüzü
+- `app/`: Flutter arayüzü. `hook/build.dart` motoru her derlemede kendiliğinden derler.
+
+Veri kamera renk uzayında 16 bit doğrusal tutulur, GPU'da kayan noktayla işlenir ve ancak
+en sonda 8 bit sRGB'ye çevrilir. Düzenleme küçültülmüş önizlemede, dışa aktarma tam
+çözünürlükte ve parça parça yapılır. Orijinal dosyaya hiç yazılmaz.
+
+## Çalıştırma
+
+Gerekenler: Flutter 3.50+, güncel Rust ve platformun C++ derleyicisi.
+
+```bash
+git clone --recurse-submodules https://github.com/LibertasPopuli/Kanko-DarkRoom.git
+cd Kanko-DarkRoom/app
+flutter run
+```
+
+## Testler
+
+```bash
+cd engine && cargo test --release
+cd app && flutter test
+```
+
+Gerçek RAW dosyalarıyla denemek için:
+
+```bash
+NEGATIF_RAWS=/raw/klasoru NEGATIF_OUT=/cikti cargo test --release -- --ignored --nocapture
+```
+
+## Üçüncü taraf
+
+RAW okuma: [LibRaw](https://www.libraw.org) (LGPL 2.1 / CDDL 1.0).

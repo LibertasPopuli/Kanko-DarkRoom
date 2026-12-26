@@ -1,0 +1,110 @@
+//! Flutter'ın çağırdığı C arayüzü. Hata olursa ayrıntı `ng_last_error`'da.
+use crate::{Photo, Settings};
+use std::cell::RefCell;
+use std::ffi::{CStr, CString, c_char};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+
+thread_local!(static ERROR: RefCell<CString> = RefCell::default());
+
+fn guard<T>(f: impl FnOnce() -> Result<T, String>) -> Option<T> {
+    let e = match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => return Some(v),
+        Ok(Err(e)) => e,
+        Err(p) => {
+            let m = p.downcast_ref::<String>().map(String::as_str).or(p.downcast_ref::<&str>().copied());
+            format!("Beklenmeyen hata: {}", m.unwrap_or("bilinmiyor"))
+        }
+    };
+    ERROR.with(|c| *c.borrow_mut() = CString::new(e.replace('\0', " ")).unwrap());
+    None
+}
+
+unsafe fn text<'a>(p: *const c_char) -> Result<&'a str, String> {
+    unsafe { CStr::from_ptr(p) }.to_str().map_err(|e| e.to_string())
+}
+unsafe fn settings(p: *const c_char) -> Result<Settings, String> {
+    serde_json::from_str(unsafe { text(p)? }).map_err(|e| format!("Ayarlar okunamadı: {e}"))
+}
+
+/// Aynı iş parçacığında bir sonraki hataya kadar geçerlidir.
+#[unsafe(no_mangle)]
+pub extern "C" fn ng_last_error() -> *const c_char {
+    ERROR.with(|c| c.borrow().as_ptr())
+}
+
+/// # Safety
+/// `path` geçerli bir UTF-8 C dizgisi olmalı. Sonuç `ng_close` ile kapatılır.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_open(path: *const c_char) -> *mut Photo {
+    guard(|| Photo::open(Path::new(unsafe { text(path)? })))
+        .map_or(std::ptr::null_mut(), |p| Box::into_raw(Box::new(p)))
+}
+
+/// # Safety
+/// `photo`, `ng_open` sonucu olmalı ve başka bir çağrıda kullanılmıyor olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_close(photo: *mut Photo) {
+    if !photo.is_null() {
+        guard(|| {
+            drop(unsafe { Box::from_raw(photo) });
+            Ok(())
+        });
+    }
+}
+
+/// Fotoğraf bilgisi (JSON). `ng_free_string` ile bırakılır.
+/// # Safety
+/// `photo` açık olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_info(photo: *const Photo) -> *mut c_char {
+    guard(|| {
+        let s = serde_json::to_string(&unsafe { &*photo }.info()).map_err(|e| e.to_string())?;
+        CString::new(s).map_err(|e| e.to_string())
+    })
+    .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// # Safety
+/// `s`, `ng_info` sonucu olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_free_string(s: *mut c_char) {
+    if !s.is_null() {
+        drop(unsafe { CString::from_raw(s) });
+    }
+}
+
+/// # Safety
+/// `out` `len` bayt, `hist` 768 adet u32 yazılabilir olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_render(
+    photo: *const Photo,
+    json: *const c_char,
+    out: *mut u8,
+    len: usize,
+    hist: *mut u32,
+) -> bool {
+    guard(|| {
+        let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+        let h = unsafe { &*photo }.render(&unsafe { settings(json)? }, out)?;
+        unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), hist, h.len()) };
+        Ok(())
+    })
+    .is_some()
+}
+
+/// # Safety
+/// `photo` açık, dizgiler geçerli olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_export_jpeg(
+    photo: *const Photo,
+    json: *const c_char,
+    path: *const c_char,
+    quality: u8,
+) -> bool {
+    guard(|| {
+        let s = unsafe { settings(json)? };
+        unsafe { &*photo }.export_jpeg(&s, Path::new(unsafe { text(path)? }), quality)
+    })
+    .is_some()
+}

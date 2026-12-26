@@ -1,0 +1,166 @@
+//! Dosya açma: RAW (LibRaw) ve JPEG/PNG/TIFF.
+use crate::color::{self, Mat3, Vec3};
+use image::ImageDecoder;
+use rayon::prelude::*;
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::Path;
+
+/// Kamera uzayında doğrusal, 16 bit RGB kaynak görüntü.
+pub struct Source {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u16>,
+    /// Veriyi 1.0 = kanal doygunluğu ölçeğine getiren çarpan. Üstü highlight payıdır.
+    pub gain: f64,
+    pub cam_xyz: Mat3,
+    pub rgb_cam: Mat3,
+    /// Veriye önceden uygulanmış beyaz dengesi çarpanları.
+    pub mul: Vec3,
+    pub is_raw: bool,
+    /// Dosyanın bir kısmı okunamadı.
+    pub damaged: bool,
+    pub camera: String,
+    pub iso: f32,
+    pub shutter: f32,
+    pub aperture: f32,
+    pub focal: f32,
+}
+
+#[repr(C)]
+struct NgRaw {
+    width: i32,
+    height: i32,
+    data: *mut u16,
+    cam_xyz: [f32; 9],
+    rgb_cam: [f32; 9],
+    mul: [f32; 3],
+    damaged: i32,
+    iso: f32,
+    shutter: f32,
+    aperture: f32,
+    focal: f32,
+    make: [c_char; 64],
+    model: [c_char; 64],
+    owner: *mut c_void,
+}
+unsafe extern "C" {
+    fn ng_raw_decode(buf: *const u8, len: usize, out: *mut NgRaw) -> c_int;
+    fn ng_raw_free(r: *mut NgRaw);
+    fn ng_raw_error(e: c_int) -> *const c_char;
+}
+
+/// CR2, NEF, DNG gibi RAW'lar da TIFF imzası taşır; bu yüzden TIFF'te uzantıya bakılır.
+fn is_standard(bytes: &[u8], ext: &str) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF]) || bytes.starts_with(b"\x89PNG") || matches!(ext, "tif" | "tiff")
+}
+
+pub fn open(path: &Path) -> Result<Source, String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let bytes = std::fs::read(path).map_err(|e| format!("Dosya okunamadı: {e}"))?;
+    if is_standard(&bytes, &ext) { standard(bytes) } else { raw(&bytes) }
+}
+
+fn mat(m: &[f32; 9]) -> Mat3 {
+    std::array::from_fn(|i| std::array::from_fn(|j| m[i * 3 + j] as f64))
+}
+
+fn raw(bytes: &[u8]) -> Result<Source, String> {
+    let mut r: NgRaw = unsafe { std::mem::zeroed() };
+    let e = unsafe { ng_raw_decode(bytes.as_ptr(), bytes.len(), &mut r) };
+    if e != 0 {
+        let msg = unsafe { CStr::from_ptr(ng_raw_error(e)) }.to_string_lossy();
+        return Err(format!("RAW açılamadı: {msg}"));
+    }
+    let n = r.width as usize * r.height as usize * 3;
+    let data = unsafe { std::slice::from_raw_parts(r.data, n) }.to_vec();
+    unsafe { ng_raw_free(&mut r) };
+
+    let rgb_cam = mat(&r.rgb_cam);
+    let mut cam_xyz = mat(&r.cam_xyz);
+    let mut mul = r.mul.map(|x| x as f64);
+    let min = mul.iter().cloned().fold(f64::MAX, f64::min);
+    let gain = if min > 0.0 { (mul.iter().cloned().fold(0.0, f64::max) / min).min(8.0) } else { 1.0 };
+    if color::invert(&cam_xyz).is_none() || min <= 0.0 {
+        // Kamera profili bilinmiyor: çekim ışığını D65 varsay.
+        cam_xyz = color::invert(&rgb_cam)
+            .map(|i| color::mul(&i, &color::XYZ_TO_SRGB))
+            .unwrap_or(color::XYZ_TO_SRGB);
+        mul = [1.0; 3];
+    }
+    let s = |c: &[c_char]| unsafe { CStr::from_ptr(c.as_ptr()) }.to_string_lossy().trim().to_string();
+    Ok(Source {
+        width: r.width as u32,
+        height: r.height as u32,
+        data,
+        gain,
+        cam_xyz,
+        rgb_cam,
+        mul,
+        is_raw: true,
+        damaged: r.damaged != 0,
+        camera: format!("{} {}", s(&r.make), s(&r.model)).trim().to_string(),
+        iso: r.iso,
+        shutter: r.shutter,
+        aperture: r.aperture,
+        focal: r.focal,
+    })
+}
+
+fn standard(bytes: Vec<u8>) -> Result<Source, String> {
+    let err = |e: image::ImageError| format!("Görüntü açılamadı: {e}");
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut dec = reader.into_decoder().map_err(err)?;
+    let orientation = dec.orientation().map_err(err)?;
+    let icc = dec.icc_profile().ok().flatten();
+    let mut img = image::DynamicImage::from_decoder(dec).map_err(err)?;
+    img.apply_orientation(orientation);
+    let mut rgb = img.into_rgb16();
+    if let Some(icc) = icc {
+        to_srgb(&mut rgb, &icc);
+    }
+    let lut: Vec<u16> = (0..=65535u32)
+        .map(|i| {
+            let v = i as f64 / 65535.0;
+            let l = if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            (l * 65535.0).round() as u16
+        })
+        .collect();
+    let (width, height) = rgb.dimensions();
+    let mut data = rgb.into_raw();
+    data.par_iter_mut().for_each(|v| *v = lut[*v as usize]);
+    Ok(Source {
+        width,
+        height,
+        data,
+        gain: 1.0,
+        cam_xyz: color::XYZ_TO_SRGB,
+        rgb_cam: color::IDENTITY,
+        mul: [1.0; 3],
+        is_raw: false,
+        damaged: false,
+        camera: String::new(),
+        iso: 0.0,
+        shutter: 0.0,
+        aperture: 0.0,
+        focal: 0.0,
+    })
+}
+
+/// Gömülü renk profili (ör. Display P3) varsa sRGB'ye çevirir; bozuk profil yok sayılır.
+fn to_srgb(img: &mut image::ImageBuffer<image::Rgb<u16>, Vec<u16>>, icc: &[u8]) {
+    let Ok(profile) = moxcms::ColorProfile::new_from_slice(icc) else { return };
+    let Ok(t) = profile.create_transform_16bit(
+        moxcms::Layout::Rgb,
+        &moxcms::ColorProfile::new_srgb(),
+        moxcms::Layout::Rgb,
+        moxcms::TransformOptions::default(),
+    ) else {
+        return;
+    };
+    let mut out = vec![0u16; img.len()];
+    if t.transform(img.as_raw(), &mut out).is_ok() {
+        img.copy_from_slice(&out);
+    }
+}
