@@ -11,6 +11,7 @@ pub mod heal;
 pub mod lens;
 pub mod mask;
 mod noise;
+pub mod select;
 mod settings;
 pub mod thumb;
 
@@ -20,6 +21,7 @@ use decode::Source;
 use geometry::Geometry;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -42,6 +44,8 @@ pub struct Photo {
     brushes: Mutex<Brushes>,
     heals: Mutex<heal::Heals>,
     lenses: OnceLock<Vec<lens::Match>>,
+    /// Bulunan seçimler; tür ve çeyrek dönüşe göre.
+    selections: Mutex<HashMap<(mask::Kind, i32), Arc<select::Selection>>>,
     view: Mutex<Slot>,
     histogram: Mutex<Slot>,
 }
@@ -175,7 +179,7 @@ impl Photo {
         let guide = gpu.guide(g.width, g.height, &g.data);
         let guide_size = [g.width as f64, g.height as f64];
         let brushes = Mutex::new(Brushes { texture: gpu.brushes(1, 1, 1), layers: Vec::new() });
-        Ok(Photo { path: path.to_owned(), src, levels, noise, guide, guide_size, haze: g.haze, brushes, heals: Mutex::default(), lenses: OnceLock::new(), view: Mutex::default(), histogram: Mutex::default() })
+        Ok(Photo { path: path.to_owned(), src, levels, noise, guide, guide_size, haze: g.haze, brushes, heals: Mutex::default(), lenses: OnceLock::new(), selections: Mutex::default(), view: Mutex::default(), histogram: Mutex::default() })
     }
 
     pub fn info(&self) -> Info {
@@ -247,9 +251,17 @@ impl Photo {
     }
 
     /// Fırça katmanlarını ayarlara uydurur; dokuyu ve uzun kenarını döndürür.
-    fn brushes(&self, gpu: &gpu::Gpu, masks: &[mask::Mask]) -> (wgpu::Texture, u32) {
+    fn brushes(&self, gpu: &gpu::Gpu, settings: &Settings, warp: &lens::Warp) -> Result<(wgpu::Texture, u32), String> {
+        let masks = &settings.masks;
+        let turn = settings.rotate.rem_euclid(4);
+        // Seçim de bir çizimdir; kilit alınmadan önce bulunmalı.
+        let found = masks.iter().take(mask::MAX).map(|m| match m.kind.found() {
+            true => self.selection(m.kind, turn).map(Some),
+            false => Ok(None),
+        });
+        let found = found.collect::<Result<Vec<_>, _>>()?;
         let mut b = self.brushes.lock().unwrap_or_else(|e| e.into_inner());
-        let need = masks.iter().take(mask::MAX).rposition(|m| !m.strokes.is_empty()).map_or(0, |i| i + 1);
+        let need = masks.iter().take(mask::MAX).rposition(mask::Mask::layered).map_or(0, |i| i + 1);
         if need > b.layers.len() {
             b.layers.resize_with(need, || mask::Layer::new(self.src.width, self.src.height));
             b.texture = gpu.brushes(b.layers[0].width, b.layers[0].height, need as u32);
@@ -259,11 +271,43 @@ impl Photo {
         }
         let Brushes { texture, layers } = &mut *b;
         for (i, (l, m)) in layers.iter_mut().zip(masks).enumerate() {
+            let found = &found[i];
+            l.place(found.as_ref().map(|_| (m.kind, turn, *warp)), || found.clone().unwrap());
             if l.update(&m.strokes) {
                 gpu.write_brush(texture, i as u32, &l.data);
             }
         }
-        (texture.clone(), texture.width().max(texture.height()))
+        Ok((texture.clone(), texture.width().max(texture.height())))
+    }
+
+    /// Fotoğraftaki gökyüzü ya da kişiler, kaynağın yönünde. İlk seferinde bir
+    /// saniye kadar sürer. `turn`: ağ fotoğrafı dik görsün diye uygulanan dönüş.
+    pub fn selection(&self, kind: mask::Kind, turn: i32) -> Result<Arc<select::Selection>, String> {
+        let turn = turn.rem_euclid(4);
+        let mut all = self.selections.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = all.get(&(kind, turn)) {
+            return Ok(s.clone());
+        }
+        let look = Settings { rotate: turn, ..Default::default() };
+        let geo = Geometry::new(self.src.width, self.src.height, &look, false);
+        let k = (mask::LONG as f64 / geo.width.max(geo.height) as f64).min(1.0);
+        let px = |v: u32| ((v as f64 * k).round() as u32).max(1);
+        let view = View {
+            x: 0.0,
+            y: 0.0,
+            width: geo.width as f64,
+            height: geo.height as f64,
+            out_width: px(geo.width),
+            out_height: px(geo.height),
+            uncropped: false,
+            show_mask: None,
+        };
+        let mut rgba = Vec::with_capacity(view.out_width as usize * view.out_height as usize * 4);
+        self.draw(&Mutex::default(), &look, &geo, &view, false, |_, row| rgba.extend_from_slice(row))?;
+        let s = select::find(kind, view.out_width, view.out_height, rgba)?.unrotate(turn);
+        let s = Arc::new(s);
+        all.insert((kind, turn), s.clone());
+        Ok(s)
     }
 
     fn draw(
@@ -347,7 +391,7 @@ impl Photo {
             // Vinyet kırpılmış kareye göredir; kırpma ekranında gösterilmez.
             params.hide_vignette();
         }
-        let (brushes, brush_long) = self.brushes(gpu, &settings.masks);
+        let (brushes, brush_long) = self.brushes(gpu, settings, &warp)?;
         let long = full[0].max(full[1]);
         params.place[..3].copy_from_slice(&[f / long, f * origin[0] / long, f * origin[1] / long].map(|v| v as f32));
         params.show = [view.show_mask.map_or(-1.0, |i| i as f32), brush_long as f32, 0.0, 0.0];

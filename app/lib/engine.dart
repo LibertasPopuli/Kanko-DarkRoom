@@ -29,6 +29,14 @@ external Pointer<Utf8> _lenses(Pointer<Void> photo);
   symbol: 'ng_heal_sources',
 )
 external Pointer<Utf8> _healSources(Pointer<Void> photo, Pointer<Utf8> json);
+@Native<Double Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>)>(
+  symbol: 'ng_find',
+)
+external double _find(
+  Pointer<Void> photo,
+  Pointer<Utf8> json,
+  Pointer<Utf8> kind,
+);
 @Native<
   Bool Function(Pointer<Void>, Pointer<Utf8>, Pointer<Double>, ffi.Size, Bool)
 >(symbol: 'ng_locate')
@@ -293,6 +301,13 @@ class Photo {
     ];
   }
 
+  /// Gökyüzünü ('sky') ya da kişileri ('person') bulur; fotoğrafta kapladığı
+  /// yeri (0..1) döndürür. Sonuç, fotoğraf kapanana kadar motorda saklanır.
+  Future<double> find(String kind, Settings settings) {
+    final h = _handle, json = jsonEncode(settings);
+    return _worker.run(() => _findJob(h, json, kind));
+  }
+
   /// Her lekenin kapatıldığı dokunun uzaklığı (0..1).
   Future<List<Offset>> healSources(Settings settings) async {
     final h = _handle, json = jsonEncode(settings);
@@ -403,6 +418,16 @@ String _lensesJob(int h) {
   _freeString(s);
   return json;
 }
+
+double _findJob(int h, String json, String kind) => using((a) {
+  final v = _find(
+    Pointer.fromAddress(h),
+    json.toNativeUtf8(allocator: a),
+    kind.toNativeUtf8(allocator: a),
+  );
+  if (v < 0) _fail();
+  return v;
+});
 
 String _healSourcesJob(int h, String json) => using((a) {
   final s = _healSources(

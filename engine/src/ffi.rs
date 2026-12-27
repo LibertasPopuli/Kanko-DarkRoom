@@ -90,6 +90,19 @@ pub unsafe extern "C" fn ng_heal_sources(photo: *const Photo, json: *const c_cha
     .map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
+/// Aranan şeyin (`kind`: "sky", "person") fotoğrafta kapladığı yer, 0..1; hatada -1.
+/// # Safety
+/// `photo` açık olmalı.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ng_find(photo: *const Photo, json: *const c_char, kind: *const c_char) -> f64 {
+    guard(|| {
+        let kind = serde_json::from_value(unsafe { text(kind)? }.into()).map_err(|e| e.to_string())?;
+        let turn = unsafe { settings(json)? }.rotate;
+        Ok(unsafe { &*photo }.selection(kind, turn)?.coverage())
+    })
+    .unwrap_or(-1.0)
+}
+
 /// Çıktı pikseli -> ham fotoğraftaki yer (0..1) ya da tersi, yerinde.
 /// # Safety
 /// `photo` açık, `points` 2*n adet f64 olmalı.

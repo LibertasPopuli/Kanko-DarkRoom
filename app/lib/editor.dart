@@ -516,9 +516,26 @@ class Editor extends ChangeNotifier {
     notifyListeners();
   }
 
-  void addMask(String kind) {
+  /// Gökyüzü ve kişi önce fotoğrafta aranır; bulunamazsa maske eklenmez.
+  Future<void> addMask(String kind) async {
+    if (!ready || masks.length >= maxMasks) return;
+    if (isFound(kind)) {
+      final sky = kind == 'sky';
+      final found = await _task(
+        sky ? tr('Gökyüzü aranıyor…') : tr('Kişiler aranıyor…'),
+        () async {
+          if (await photo!.find(kind, settings) < 0.002) {
+            throw EngineException(
+              sky
+                  ? tr('Bu fotoğrafta gökyüzü bulunamadı.')
+                  : tr('Bu fotoğrafta kişi bulunamadı.'),
+            );
+          }
+        },
+      );
+      if (!found || _disposed || !_masking) return;
+    }
     final all = masks;
-    if (!ready || all.length >= maxMasks) return;
     _apply({
       ...settings,
       'masks': [...all, newMask(kind, sourceMap, outputSize)],

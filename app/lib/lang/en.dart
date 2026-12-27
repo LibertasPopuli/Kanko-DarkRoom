@@ -272,4 +272,17 @@ const en = <String, String>{
   'Fırça boyu: Shift ve fare tekerleği · Gezinme: sağ tuş':
       'Brush size: Shift and mouse wheel · Pan: right button',
   'Seçili lekeyi geri getir': 'Restore the selected spot',
+  'Gökyüzü': 'Sky',
+  'Kişi': 'Person',
+  'Seçim': 'Selection',
+  'Gökyüzü aranıyor…': 'Finding the sky…',
+  'Kişiler aranıyor…': 'Finding people…',
+  'Bu fotoğrafta gökyüzü bulunamadı.': 'No sky was found in this photo.',
+  'Bu fotoğrafta kişi bulunamadı.': 'No people were found in this photo.',
+  'Eksik ya da fazla yerleri Boya ve Sil ile düzelt.':
+      'Fix missing or extra areas with Paint and Erase.',
+  'Gökyüzü ve Kişi: uygulama yerini kendisi bulur.':
+      'Sky and Person: found automatically.',
+  'Seçim yapılamadı': 'Could not make the selection',
+  'Geçersiz seçim': 'Invalid selection',
 };

@@ -10,6 +10,8 @@ import 'l10n.dart';
 enum MaskTool { shape, add, erase }
 
 const maskKinds = [
+  ('sky', 'Gökyüzü', Icons.cloud_outlined),
+  ('person', 'Kişi', Icons.person_outline),
   ('linear', 'Geçiş', Icons.gradient),
   ('radial', 'Daire', Icons.circle_outlined),
   ('brush', 'Fırça', Icons.brush_outlined),
@@ -34,6 +36,9 @@ const maskFeather = Control(
   initial: 60,
   mask: true,
 );
+
+/// Yerini uygulamanın bulduğu maskeler.
+bool isFound(String kind) => kind == 'sky' || kind == 'person';
 
 /// "Daire 2" gibi; aynı türdekiler arasında numaralanır.
 String maskName(List<Settings> masks, int i) {

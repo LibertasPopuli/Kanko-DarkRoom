@@ -20,13 +20,13 @@ pub fn log_luma(row: &[f32; 3], p: [f32; 3]) -> f32 {
     (row[0] * p[0] + row[1] * p[1] + row[2] * p[2]).max(1e-5).log2()
 }
 
-struct Plane {
-    w: usize,
-    h: usize,
+pub struct Plane {
+    pub w: usize,
+    pub h: usize,
 }
 impl Plane {
     /// Yarıçapı r olan kutu ortalaması; kenarda yalnızca içerideki pikseller sayılır.
-    fn blur(&self, v: &[f32], r: usize) -> Vec<f32> {
+    pub fn blur(&self, v: &[f32], r: usize) -> Vec<f32> {
         fn line(src: impl Fn(usize) -> f32, n: usize, r: usize, mut out: impl FnMut(usize, f32)) {
             let mut sum: f64 = (0..r.min(n)).map(|i| src(i) as f64).sum();
             let mut count = r.min(n);

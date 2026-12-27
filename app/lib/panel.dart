@@ -1407,6 +1407,7 @@ class MaskPanel extends StatelessWidget {
                 'Fotoğrafın yalnızca bir bölümünü düzenlemek için maske ekle.',
               ),
               '',
+              tr('Gökyüzü ve Kişi: uygulama yerini kendisi bulur.'),
               tr('Geçiş: gökyüzü gibi bir kenardan başlayan alanlar.'),
               tr('Daire: yüz, çiçek gibi tek bir nesne.'),
               tr('Fırça: istediğin yeri elle boya.'),
@@ -1455,7 +1456,11 @@ class MaskPanel extends StatelessWidget {
         if (m != null) ...[
           const SizedBox(height: 12),
           _Tabs(
-            names: [if (!brush) tr('Taşı'), tr('Boya'), tr('Sil#boya')],
+            names: [
+              if (!brush) isFound('${m['kind']}') ? tr('Seçim') : tr('Taşı'),
+              tr('Boya'),
+              tr('Sil#boya'),
+            ],
             selected: editor.tool.index - (brush ? 1 : 0),
             onChanged: (i) =>
                 editor.tool = MaskTool.values[i + (brush ? 1 : 0)],
@@ -1463,6 +1468,11 @@ class MaskPanel extends StatelessWidget {
           if (editor.tool == MaskTool.shape) ...[
             if (m['kind'] == 'radial')
               ControlSlider(editor: editor, control: maskFeather),
+            if (isFound('${m['kind']}'))
+              Text(
+                tr('Eksik ya da fazla yerleri Boya ve Sil ile düzelt.'),
+                style: _small(context),
+              ),
           ] else ...[
             ValueSlider(
               label: tr('Fırça boyu'),

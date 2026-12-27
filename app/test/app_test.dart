@@ -101,6 +101,11 @@ void main() {
             e.addMask(kind);
             await look('$lang $size maske $kind');
           }
+          // Aramayı beklemeden yalnızca paneli.
+          e
+            ..changeMask({'kind': 'sky'})
+            ..selectMask(2);
+          await look('$lang $size maske sky');
           e.resetAll();
           await t.tap(find.byTooltip(tr('Diğer')).last);
           await look('$lang $size menü');

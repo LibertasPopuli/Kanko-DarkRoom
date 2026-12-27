@@ -3,14 +3,17 @@
 //! Konumlar kaynağın genişlik ve yüksekliğine göre 0..1, uzunluklar uzun kenara
 //! görelidir. Böylece maske, sonradan kırpılan veya döndürülen fotoğrafta da
 //! aynı nesnenin üzerinde kalır.
+use crate::lens::Warp;
+use crate::select::Selection;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 pub const MAX: usize = 8;
 /// Fırça katmanının uzun kenarı.
-const LONG: u32 = 2048;
+pub const LONG: u32 = 2048;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     /// Yalnızca fırça darbeleri.
@@ -20,6 +23,23 @@ pub enum Kind {
     Linear,
     /// Elipsin içi.
     Radial,
+    /// Kendiliğinden bulunan gökyüzü (select.rs).
+    Sky,
+    /// Kendiliğinden bulunan kişiler.
+    Person,
+}
+
+impl Kind {
+    pub fn found(self) -> bool {
+        matches!(self, Kind::Sky | Kind::Person)
+    }
+}
+
+impl Mask {
+    /// Fırça katmanı gerekiyor mu.
+    pub fn layered(&self) -> bool {
+        self.kind.found() || !self.strokes.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -71,14 +91,26 @@ pub struct Stroke {
 /// Sırayla ekleme ve silme böylece tabandan bağımsız biriktirilebilir.
 type Texel = [u8; 2];
 
+/// Seçimin hangi ayarlarla yerleştirildiği: tür, çeyrek dönüş, lens düzeltmesi.
+pub type Placed = (Kind, i32, Warp);
+
+struct Base {
+    placed: Placed,
+    data: Vec<Texel>,
+}
+
 pub struct Layer {
     pub width: u32,
     pub height: u32,
     pub data: Vec<Texel>,
     strokes: Vec<Stroke>,
+    /// Darbelerin altındaki seçim; yoksa şekil shader'dadır.
+    base: Option<Base>,
     /// Son darbe hariç hepsi; çizim sürerken yalnızca son darbe yeniden işlenir.
     before: Vec<Texel>,
     settled: usize,
+    /// Seçim değişti, henüz bildirilmedi.
+    fresh: bool,
 }
 
 impl Layer {
@@ -87,18 +119,64 @@ impl Layer {
         let px = |v: u32| ((v as f64 * k).round() as u32).max(1);
         let (width, height) = (px(sw), px(sh));
         let data = vec![[255, 0]; width as usize * height as usize];
-        Layer { width, height, before: data.clone(), data, strokes: Vec::new(), settled: 0 }
+        Layer { width, height, before: data.clone(), data, strokes: Vec::new(), base: None, settled: 0, fresh: false }
+    }
+
+    /// Darbelerin altına seçimi koyar; `find` yalnızca değiştiyse çağrılır.
+    pub fn place(&mut self, want: Option<Placed>, find: impl FnOnce() -> Arc<Selection>) {
+        if self.base.as_ref().map(|b| &b.placed) == want.as_ref() {
+            return;
+        }
+        self.base = want.map(|placed| {
+            let (s, warp) = (find(), &placed.2);
+            let (w, h) = (self.width as usize, self.height as usize);
+            let size = [w as f64, h as f64];
+            let hd = size[0].hypot(size[1]) / 2.0;
+            let direct = !warp.moves() && (s.width, s.height) == (self.width, self.height);
+            let (sw, sh) = (s.width as usize, s.height as usize);
+            let mut data = vec![[0; 2]; w * h];
+            data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                for (x, t) in row.iter_mut().enumerate() {
+                    if direct {
+                        *t = [0, s.data[y * w + x]];
+                        continue;
+                    }
+                    let p = [x as f64 + 0.5 - size[0] / 2.0, y as f64 + 0.5 - size[1] / 2.0];
+                    let q = if warp.moves() { warp.map(p.map(|v| v / hd)).map(|v| v * hd) } else { p };
+                    let u = ((q[0] / size[0] + 0.5) * sw as f64 - 0.5).clamp(0.0, (sw - 1) as f64);
+                    let v = ((q[1] / size[1] + 0.5) * sh as f64 - 0.5).clamp(0.0, (sh - 1) as f64);
+                    let (i, j, fx, fy) = (u as usize, v as usize, u.fract(), v.fract());
+                    let g = |i: usize, j: usize| s.data[j.min(sh - 1) * sw + i.min(sw - 1)] as f64;
+                    let a = g(i, j) * (1.0 - fx) + g(i + 1, j) * fx;
+                    let b = g(i, j + 1) * (1.0 - fx) + g(i + 1, j + 1) * fx;
+                    *t = [0, (a * (1.0 - fy) + b * fy).round() as u8];
+                }
+            });
+            Base { placed, data }
+        });
+        self.reset();
+        self.data.copy_from_slice(&self.before);
+        self.strokes.clear();
+        self.fresh = true;
+    }
+
+    fn reset(&mut self) {
+        match &self.base {
+            Some(b) => self.before.copy_from_slice(&b.data),
+            None => self.before.fill([255, 0]),
+        }
+        self.settled = 0;
     }
 
     /// Değişiklik olduysa true.
     pub fn update(&mut self, strokes: &[Stroke]) -> bool {
         if self.strokes == strokes {
-            return false;
+            return std::mem::take(&mut self.fresh);
         }
+        self.fresh = false;
         let settle = strokes.len().saturating_sub(1);
         if self.settled > settle || self.strokes.get(..self.settled) != strokes.get(..self.settled) {
-            self.before.fill([255, 0]);
-            self.settled = 0;
+            self.reset();
         }
         for s in &strokes[self.settled..settle] {
             stamp(self.width, self.height, &mut self.before, s);

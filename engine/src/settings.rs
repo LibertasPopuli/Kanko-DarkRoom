@@ -226,7 +226,7 @@ impl Settings {
         MaskParams {
             shape: [
                 match m.kind {
-                    Kind::Brush => 0.0,
+                    Kind::Brush | Kind::Sky | Kind::Person => 0.0,
                     Kind::Linear => 1.0,
                     Kind::Radial => 2.0,
                 },
@@ -241,7 +241,7 @@ impl Settings {
                 v(n(m.saturation)),
                 v(n(m.clarity)),
                 v(n(m.dehaze)),
-                if m.strokes.is_empty() { -1.0 } else { at as f32 },
+                if m.layered() { at as f32 } else { -1.0 },
             ],
             gain: if on { [gain[0] as f32, gain[1] as f32, gain[2] as f32, 0.0] } else { [1.0; 4] },
         }

@@ -515,6 +515,67 @@ fn locate_round_trips_through_lens_and_geometry() {
     }
 }
 
+/// Mavi gökyüzü, dalgalı ufuk, yeşil dokulu yer.
+fn meadow(x: u32, y: u32) -> [u8; 3] {
+    let horizon = 330.0 + 25.0 * (x as f64 / 90.0).sin();
+    if (y as f64) < horizon {
+        let t = y as f64 / horizon;
+        return [(70.0 + 110.0 * t) as u8, (130.0 + 80.0 * t) as u8, (215.0 + 30.0 * t) as u8];
+    }
+    let v = 40.0 * hash(x / 3, y / 3);
+    [(50.0 + v) as u8, (85.0 + v) as u8, 30]
+}
+
+#[test]
+fn sky_is_found_and_edited_alone() {
+    use negatif_engine::mask::{Kind, Mask, Stroke};
+    let p = Photo::open(&png("sky.png", 900, 600, meadow)).unwrap();
+    let sky = |x: u32, y: u32| (y as f64) < 330.0 + 25.0 * (x as f64 / 90.0).sin();
+    let sel = p.selection(Kind::Sky, 0).unwrap();
+    assert_eq!((sel.width, sel.height), (900, 600));
+    let wrong = (0..900 * 600).filter(|i| (sel.data[*i as usize] > 127) != sky(i % 900, i / 900)).count();
+    assert!(wrong < 900 * 600 / 100, "yanlış piksel: {wrong}");
+    assert!(p.selection(Kind::Person, 0).unwrap().coverage() < 0.002);
+
+    let mask = |strokes| Mask { kind: Kind::Sky, exposure: -1.5, strokes, ..Default::default() };
+    let before = p.develop_full(&Settings::default()).unwrap();
+    let s = set(|s| s.masks = vec![mask(vec![])]);
+    let after = p.develop_full(&s).unwrap();
+    for x in (50..900).step_by(100) {
+        assert!(after.get_pixel(x, 150).0[2] < before.get_pixel(x, 150).0[2] - 40);
+        assert_eq!(after.get_pixel(x, 500), before.get_pixel(x, 500));
+    }
+    // Fırça seçimden çıkarır ve ekler.
+    let dab = |y: f64, erase| Stroke { radius: 0.05, feather: 0.0, flow: 100.0, erase, points: vec![0.5, y] };
+    let t = p.develop_full(&set(|s| s.masks = vec![mask(vec![dab(0.25, true), dab(0.83, false)])])).unwrap();
+    assert_eq!(t.get_pixel(450, 150), before.get_pixel(450, 150));
+    assert!(t.get_pixel(450, 498).0[1] < before.get_pixel(450, 498).0[1]);
+    assert_eq!(t.get_pixel(50, 150), after.get_pixel(50, 150));
+    // Darbeler geri alınınca seçim, tür değişince yalnızca fırça kalır.
+    assert!(p.develop_full(&s).unwrap() == after);
+    let brush = set(|s| s.masks = vec![Mask { exposure: -1.5, ..Default::default() }]);
+    assert!(p.develop_full(&brush).unwrap() == before);
+
+    // Lens düzeltmesi fotoğrafı bükse de seçim ufka oturur.
+    let bend = |m: Vec<Mask>| set(|s| { s.lens_distortion = 80.0; s.perspective_y = 30.0; s.masks = m.clone() });
+    let (a, b) = (p.develop_full(&bend(vec![])).unwrap(), p.develop_full(&bend(vec![mask(vec![])])).unwrap());
+    let bad = a.pixels().zip(b.pixels()).filter(|(a, b)| (a.0[2] > 120) != (a.0[2] > b.0[2].saturating_add(25))).count();
+    assert!(bad < 900 * 600 / 50, "{bad}");
+}
+
+#[test]
+fn sideways_photo_is_selected_after_rotating() {
+    use negatif_engine::mask::Kind;
+    // Yan yatmış fotoğraf: gökyüzü solda; saat yönünde bir çeyrekte üste gelir.
+    let p = Photo::open(&png("side.png", 600, 900, |x, y| meadow(899 - y, x))).unwrap();
+    let s = p.selection(Kind::Sky, 1).unwrap();
+    assert_eq!((s.width, s.height), (600, 900));
+    let at = |x: usize, y: usize| s.data[y * 600 + x];
+    for y in (50..900).step_by(100) {
+        assert!(at(100, y) > 200 && at(500, y) < 50, "{y}: {} {}", at(100, y), at(500, y));
+    }
+}
+
 #[test]
 fn mask_luminance_range_and_overlay() {
     use negatif_engine::mask::{Kind, Mask};

@@ -427,4 +427,39 @@ void main() {
       expect(e.settings.containsKey('heals'), isFalse);
     });
   });
+
+  testWidgets('gökyüzü bulunur, olmayan kişi için maske eklenmez', (t) async {
+    await t.runAsync(() async {
+      final rec = ui.PictureRecorder();
+      ui.Canvas(rec)
+        ..drawColor(const ui.Color(0xFF4A7A30), ui.BlendMode.src)
+        ..drawRect(
+          const ui.Rect.fromLTWH(0, 0, 600, 220),
+          ui.Paint()
+            ..shader = ui.Gradient.linear(
+              ui.Offset.zero,
+              const ui.Offset(0, 220),
+              const [ui.Color(0xFF4682D7), ui.Color(0xFFB4D2F5)],
+            ),
+        );
+      final img = await rec.endRecording().toImage(600, 400);
+      final png = await img.toByteData(format: ui.ImageByteFormat.png);
+      final f = File('${dir.path}/gok.png')
+        ..writeAsBytesSync(png!.buffer.asUint8List());
+      await e.open(f.path);
+      e.masking = true;
+      final adding = e.addMask('sky');
+      expect(e.busy, 'Gökyüzü aranıyor…');
+      await adding;
+      expect(e.busy, isNull);
+      expect(e.mask, {'kind': 'sky'});
+      expect(e.tool, MaskTool.shape);
+      expect(maskName(e.masks, 0), 'Gökyüzü 1');
+
+      await e.addMask('person');
+      expect(e.masks, hasLength(1));
+      expect(e.error, 'Bu fotoğrafta kişi bulunamadı.');
+      e.clearError();
+    });
+  });
 }

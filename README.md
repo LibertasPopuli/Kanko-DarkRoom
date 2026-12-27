@@ -14,6 +14,7 @@ Tek kod tabanıyla Windows, macOS, Linux, Android ve iOS hedefler.
   - `src/thumb.rs`: galeri için küçük resimler
   - `src/mask.rs`: bölgesel düzenleme maskeleri ve fırça
   - `src/heal.rs`: leke silme
+  - `src/select.rs`: gökyüzü ve kişi seçimi
   - `src/lens.rs`: lens tanıma, lens düzeltme ve perspektif
   - `src/color.rs`: Kelvin/ton modeli
   - `src/geometry.rs`, `src/curve.rs`: kırpma/döndürme ve ton eğrisi
@@ -79,6 +80,15 @@ HEIC/AVIF okuma: [heifer](https://github.com/HarpeLm/Heifer) (MIT / Apache 2.0).
 
 Yazılımsal Vulkan (llvmpipe) testlerde `SIGILL` ile çökerse `GALLIUM_OVERRIDE_CPU_CAPS=avx` ile
 çalıştır; bazı sanal makinelerde işlemcinin desteklemediği komutlar üretiyor.
+
+## Seçim modelleri
+
+`engine/data/sky.onnx` ve `person.onnx`, Google'ın
+[DeepLab](https://github.com/tensorflow/models/tree/master/research/deeplab)
+modellerinden `engine/tools/models.py` ile dönüştürülmüştür
+([Apache 2.0](engine/data/LICENSE-models.txt)). Cihazda
+[rten](https://github.com/robertknight/rten) (MIT / Apache 2.0) ile çalışırlar;
+fotoğraf hiçbir yere gönderilmez.
 
 ## Lens verisi
 
